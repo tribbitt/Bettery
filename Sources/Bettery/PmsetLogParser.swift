@@ -6,9 +6,7 @@ struct SleepInterval: Codable, Equatable {
 }
 
 enum PmsetLogParser {
-    /// Parses `pmset -g log` and returns, for the last `hours` hours:
-    /// - `samples`: one event-sourced sample per 10-minute slot with activity
-    /// - `sleepIntervals`: explicit Sleep → Wake event pairs (DarkWake doesn't end sleep)
+    // 10-min bucketed samples + explicit Sleep→Wake intervals (DarkWake excluded).
     static func parseLastHours(_ hours: Int) -> (samples: [BatterySample], sleepIntervals: [SleepInterval]) {
         guard let output = runPmsetLog() else { return ([], []) }
         let cutoff = Date().addingTimeInterval(-Double(hours) * 3600)
@@ -31,24 +29,19 @@ enum PmsetLogParser {
     private static func runPmsetLog() -> String? {
         let task = Process()
         task.launchPath = "/bin/bash"
-        // Bumped tail to 5000 vs the previous 1000 — Sleep/Wake events are
-        // sparser than Assertions, so we need more headroom to capture a full
-        // 24h of explicit sleep boundaries. Output is still well under a MB
-        // after the grep filter.
+        // tail 5000: enough headroom for 24h of Sleep/Wake boundaries.
         task.arguments = ["-c", "pmset -g log 2>/dev/null | grep -E 'Using (AC|Batt|BATT)' | tail -n 5000"]
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = Pipe()
         do { try task.run() } catch { return nil }
-        // CRITICAL: read BEFORE waitUntilExit. If the pipe buffer fills, the
-        // child blocks on write and waitUntilExit never returns → silent hang.
+        // GOTCHA: read before waitUntilExit — a full pipe blocks the child.
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
         return String(data: data, encoding: .utf8)
     }
 
-    // Group 1: timestamp.  Group 2: event-type word (Sleep, Wake, DarkWake, …).
-    // Group 3: AC/Batt.    Group 4: charge percentage.
+    // Groups: 1=timestamp, 2=event type, 3=AC/Batt, 4=charge %.
     private static let linePattern: NSRegularExpression? = {
         try? NSRegularExpression(
             pattern: #"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4})\s+(\S+).*?Using (AC|Batt|BATT)\s*[\( ]?Charge:\s*(\d+)"#,
@@ -87,7 +80,7 @@ enum PmsetLogParser {
         return results
     }
 
-    /// Collapse raw events into one representative sample per 10-minute slot.
+    // One averaged sample per 10-min slot.
     private static func bucketByTenMinutes(_ raw: [RawEvent]) -> [BatterySample] {
         let slotDuration: TimeInterval = 10 * 60
         var buckets: [Int: (total: Double, count: Int, charging: Int)] = [:]
@@ -109,11 +102,9 @@ enum PmsetLogParser {
             }
     }
 
-    /// Reduces the event stream to explicit Sleep → Wake intervals. DarkWake
-    /// fires repeatedly during sleep (TCP keepalive, NTP, Bluetooth, push) and
-    /// does NOT end the sleep period — only a real Wake does. Without this
-    /// distinction, we'd close every sleep on the first DarkWake and miss
-    /// 90%+ of overnight sleep coverage.
+    // GOTCHA: DarkWake fires every ~15-30 min during sleep (keepalive/BT/push) and
+    // does NOT end a sleep period — only an explicit "Wake" does. Treating
+    // DarkWake as Wake collapses 90%+ of overnight sleep coverage.
     private static func sleepIntervals(from raw: [RawEvent]) -> [SleepInterval] {
         let sorted = raw.sorted { $0.date < $1.date }
         var intervals: [SleepInterval] = []
@@ -131,9 +122,7 @@ enum PmsetLogParser {
                 break    // DarkWake, Assertions, Notification, etc.
             }
         }
-        // Unclosed Sleep at the tail = the system was sleeping when the log
-        // was captured and woke just now to run us. Close at "now" so the
-        // most recent sleep is still visualized.
+        // Unclosed tail = we just woke; close at now so the latest sleep renders.
         if let start = sleepStart {
             intervals.append(SleepInterval(start: start, end: Date()))
         }

@@ -29,15 +29,9 @@ struct BatterySample: Codable, Equatable {
         self.percentage = try c.decode(Double.self, forKey: .percentage)
         self.state = try c.decode(BatteryState.self, forKey: .state)
 
-        // Pmset's bucketing always produces timestamps at exact 10-min
-        // boundaries (epoch divisible by 600); live samples come from Date()
-        // with sub-second precision and essentially never align. We trust this
-        // signal OVER any stored `source` value, because a previous app
-        // version had a buggy `?? .live` default that re-saved pmset events
-        // tagged as live — and once those got persisted, the file would never
-        // self-heal under a defer-to-stored-value scheme. Deriving from the
-        // timestamp on every load means the data corrects itself on the next
-        // save regardless of what was previously written.
+        // GOTCHA: derive source from timestamp on every load — pmset events
+        // land on exact 600s boundaries, live samples never do. Overriding any
+        // stored `source` lets the file self-heal from older buggy writes.
         let epoch = self.timestamp.timeIntervalSince1970
         let onBoundary = epoch.truncatingRemainder(dividingBy: 600) < 0.001
         if onBoundary {
@@ -59,8 +53,7 @@ final class BatteryHistory: ObservableObject {
     private let windowDuration: TimeInterval = 24 * 3600
     private let queue = DispatchQueue(label: "bettery.history", qos: .utility)
 
-    // Throttle disk writes: at 5-sec sampling, save every 12 ticks ≈ once per minute.
-    // Cheap on SSD and bounds data loss to roughly one minute if the process is killed.
+    // Save every 12 ticks ≈ once a minute. Bounds data loss at ~1 min.
     private var appendsSinceSave = 0
     private let saveEveryNAppends = 12
 
@@ -83,8 +76,7 @@ final class BatteryHistory: ObservableObject {
         loadFromDisk()
     }
 
-    /// Synchronous read on init so the graph has data on first render.
-    /// At ~17k samples / 24h, decoding is well under 100ms.
+    // Synchronous so the graph has data on first render (~17k samples decode in <100ms).
     private func loadFromDisk() {
         guard let url = storeURL,
               let data = try? Data(contentsOf: url),
@@ -94,9 +86,7 @@ final class BatteryHistory: ObservableObject {
                         .sorted { $0.timestamp < $1.timestamp }
     }
 
-    /// Backfill from pmset event log. Merges in any events not already covered
-    /// by persisted/live samples — these are what give us coverage during sleep
-    /// (when our 5-sec timer isn't firing).
+    // Backfills sleep-window coverage from pmset log (5-sec timer doesn't fire while asleep).
     func loadHistorical() {
         queue.async { [weak self] in
             guard let self else { return }
@@ -104,11 +94,8 @@ final class BatteryHistory: ObservableObject {
             let parsed = PmsetLogParser.parseLastHours(hours)
             DispatchQueue.main.async {
                 let cutoff = Date().addingTimeInterval(-self.windowDuration)
-                // Dedup by 1-minute bucket: pmset events at exact 10-min
-                // boundaries can land alongside live samples (which sit at
-                // arbitrary fractional seconds) without colliding on a
-                // whole-second key. Bucketing by minute reliably suppresses
-                // those redundant pmset events wherever live coverage exists.
+                // Dedup by 1-min bucket — live samples have fractional seconds
+                // so a whole-second key would never collide with pmset events.
                 let liveMinutes = Set(self.samples
                     .filter { $0.source == .live }
                     .map { Int($0.timestamp.timeIntervalSince1970 / 60) })
@@ -125,7 +112,7 @@ final class BatteryHistory: ObservableObject {
         }
     }
 
-    /// Must be called on the main thread (timer callback).
+    // Main-thread only (timer callback).
     func append(percentage: Double, state: BatteryState) {
         let sample = BatterySample(timestamp: Date(), percentage: percentage, state: state, source: .live)
         let cutoff = Date().addingTimeInterval(-windowDuration)
@@ -138,9 +125,7 @@ final class BatteryHistory: ObservableObject {
         }
     }
 
-    /// Force a synchronous save — call on app termination so we don't lose
-    /// the trailing partial minute of samples between the last throttled write
-    /// and shutdown.
+    // Sync save for shutdown — captures the partial minute since last throttled write.
     func saveNow() {
         guard let url = storeURL else { return }
         let snapshot = samples

@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Bettery}",
+            "name": "Debug Bettery",
+            "target": "Bettery",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug Bettery"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:Bettery}",
+            "name": "Release Bettery",
+            "target": "Bettery",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release Bettery"
+        }
+    ]
+}

@@ -6,21 +6,14 @@ struct EnergyApp {
     let pid: pid_t
     let name: String
     let icon: NSImage?
-    let bundleIdentifier: String?
 }
 
-// macOS's private PowerLog daemon computes a real per-process "energy impact"
-// (CPU + GPU + wakes + I/O + network) and is what Settings/Activity Monitor
-// surface as "Apps Using Significant Energy." Third-party apps can't read it.
-// The closest public signal: IOPMCopyAssertionsByProcess, which lists every
-// process currently holding a power-management assertion (keeping the display
-// or system awake). These are the apps Apple flags too — video calls,
-// browsers playing media, compilers, downloads, etc.
+// PowerLog (Apple's "Apps Using Significant Energy" source) is private — we
+// approximate it via IOPMCopyAssertionsByProcess, which lists processes
+// holding sleep-prevention assertions.
 enum AssertionsMonitor {
 
-    // Only assertions that meaningfully impact energy. We intentionally skip
-    // UserIsActive (HID events, fires on any input) and BackgroundTask
-    // (transient, not energy-heavy).
+    // Skips UserIsActive (any HID input) and BackgroundTask (transient).
     private static let energyImpactingTypes: Set<String> = [
         kIOPMAssertionTypePreventUserIdleSystemSleep as String,
         kIOPMAssertionTypePreventUserIdleDisplaySleep as String,
@@ -43,25 +36,18 @@ enum AssertionsMonitor {
 
             let active = assertions.contains { a in
                 guard let type = a["AssertType"] as? String else { return false }
-                // AssertLevel > 0 means the assertion is currently holding;
-                // some entries linger at level 0 after being released.
+                // Level 0 = released-but-lingering; only > 0 still holds.
                 let level = (a["AssertLevel"] as? Int) ?? 255
                 return level > 0 && energyImpactingTypes.contains(type)
             }
             guard active else { continue }
 
-            // Skip daemons / agents — they have no UI and would clutter the list.
-            // NSRunningApplication only returns regular foreground-capable apps.
+            // Skip daemons/agents (no UI).
             guard let app = NSRunningApplication(processIdentifier: pid),
                   app.activationPolicy == .regular else { continue }
 
             let name = app.localizedName ?? app.bundleIdentifier ?? "Process \(pid)"
-            result.append(EnergyApp(
-                pid: pid,
-                name: name,
-                icon: app.icon,
-                bundleIdentifier: app.bundleIdentifier
-            ))
+            result.append(EnergyApp(pid: pid, name: name, icon: app.icon))
             seen.insert(pid)
         }
         return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }

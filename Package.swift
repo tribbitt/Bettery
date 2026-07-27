@@ -12,7 +12,10 @@ let package = Package(
             path: "Sources/Bettery",
             resources: [
                 .copy("Resources/betterywhiteicon.png"),
-                .copy("Resources/betterywhitefrownicon.png")
+                .copy("Resources/betterywhitefrownicon.png"),
+                .copy("Resources/betterywhiteuwuicon.png"),
+                .copy("Resources/betterywhiteangryuwuicon.png"),
+                .copy("Resources/betterywhiteangryicon.png")
             ]
         )
     ]

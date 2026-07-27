@@ -8,8 +8,7 @@ enum BatteryState: String, Codable {
 }
 
 final class BatteryManager {
-    /// Iterates power-source descriptions and returns the first non-nil extraction.
-    /// Centralizes the snapshot/sources/description dance that all IOPS reads share.
+    // Shared IOPS snapshot→sources→description traversal, used by every reader.
     private func firstPowerSource<T>(_ extract: ([String: Any]) -> T?) -> T? {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources  = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
@@ -21,7 +20,6 @@ final class BatteryManager {
         return nil
     }
 
-    /// Returns current battery percentage (0-100), or nil if no battery.
     func batteryPercentage() -> Double? {
         firstPowerSource { desc in
             guard let cap = desc[kIOPSCurrentCapacityKey] as? Int,
@@ -30,16 +28,13 @@ final class BatteryManager {
         }
     }
 
-    /// True if currently plugged in / charging.
     func isCharging() -> Bool {
         firstPowerSource { desc -> Bool? in
             (desc[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue ? true : nil
         } ?? false
     }
 
-    /// Returns the human-readable name of the active power source — one of
-    /// "AC Power", "Battery", "Off Line", or "UPS". Falls back to "Unknown"
-    /// if IOKit returns nothing (rare on Macs).
+    // Returns "AC Power" / "Battery" / "Offline" / "Unknown".
     func powerSourceName() -> String {
         firstPowerSource { desc -> String? in
             guard let state = desc[kIOPSPowerSourceStateKey] as? String else { return nil }
@@ -52,39 +47,31 @@ final class BatteryManager {
         } ?? "Unknown"
     }
 
-    /// Returns whether low power mode is enabled for the current power source.
-    /// Direct property read — no subprocess. The previous implementation forked
-    /// `pmset -g` and parsed its output every 5-sec tick, which alone burned
-    /// ~1.7% of CPU sustained (~50ms of fork+exec+pipe per tick).
+    // Direct property read — forking pmset every 5s used to burn ~1.7% CPU.
     func isLowPowerModeEnabled() -> Bool {
         ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     static let sudoersFilePath = "/etc/sudoers.d/bettery-pmset"
 
-    /// True iff the passwordless-sudo rule for pmset has been installed.
     static func sudoersInstalled() -> Bool {
         FileManager.default.fileExists(atPath: sudoersFilePath)
     }
 
-    /// One-time setup: writes a sudoers fragment letting the current user run
-    /// `/usr/bin/pmset` without a password. Prompts for admin credentials once
-    /// via osascript; afterwards every toggle is silent.
+    // One-time admin prompt installs a NOPASSWD rule; subsequent toggles are silent.
     @discardableResult
     func installSudoersRule() -> Bool {
         let username = NSUserName()
-        // Validate username — only proceed if it's a sane shell-safe identifier.
+        // Shell-safe identifier only.
         let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-."))
         guard !username.isEmpty,
               username.unicodeScalars.allSatisfy({ safe.contains($0) }) else { return false }
 
         let line = "\(username) ALL=(ALL) NOPASSWD: /usr/bin/pmset\n"
 
-        // Write the rule to a temp file ourselves — /tmp is world-writable, no privileges
-        // needed. This keeps the AppleScript shell command quote-free so it isn't mangled
-        // by AppleScript's string interpolation (previous version had double quotes inside
-        // the shell command, which terminated the outer AppleScript string and silently
-        // produced malformed AppleScript that did nothing).
+        // GOTCHA: stage in a temp file so the AppleScript shell string stays
+        // quote-free — embedding `"..."` inside `do shell script "..."` breaks
+        // AppleScript string interpolation and silently produces a no-op.
         let tmpPath = "/tmp/bettery-sudoers-rule"
         do {
             try line.write(toFile: tmpPath, atomically: true, encoding: .utf8)
@@ -94,8 +81,7 @@ final class BatteryManager {
         }
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
 
-        // visudo validates the rule before we copy it to the real sudoers.d directory,
-        // so a malformed rule can never break sudo.
+        // visudo -cf validates before install — a malformed rule never reaches sudoers.d.
         let shell = "/usr/sbin/visudo -cf \(tmpPath) >/dev/null && /usr/bin/install -m 0440 -o root -g wheel \(tmpPath) \(Self.sudoersFilePath)"
         let script = "do shell script \"\(shell)\" with administrator privileges"
         var err: NSDictionary?
@@ -108,12 +94,7 @@ final class BatteryManager {
         return Self.sudoersInstalled()
     }
 
-    /// Toggle macOS low power mode.
-    ///
-    /// Tries `sudo -n pmset …` first, which succeeds silently once the user
-    /// has clicked "Allow without password" once (or configured sudoers
-    /// manually). If that fails, falls back to osascript, which prompts for
-    /// the admin password every time.
+    // sudo -n first (silent if sudoers installed); osascript fallback prompts.
     @discardableResult
     func setLowPowerMode(_ enabled: Bool) -> Bool {
         let value = enabled ? "1" : "0"
@@ -144,19 +125,5 @@ final class BatteryManager {
             return true
         }
         return false
-    }
-
-    private func runPmset(args: [String]) -> String? {
-        let task = Process()
-        task.launchPath = "/usr/bin/pmset"
-        task.arguments = args
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        do { try task.run() } catch { return nil }
-        // Read BEFORE waitUntilExit — pipe fills up and child blocks if you wait first.
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        return String(data: data, encoding: .utf8)
     }
 }

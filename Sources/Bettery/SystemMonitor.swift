@@ -5,7 +5,6 @@ import Darwin
 final class SystemMonitor {
     private var prevCPUTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
 
-    /// Returns overall CPU usage as a percentage (0-100), averaged across all cores.
     func sampleCPU() -> Double {
         var cpuLoadInfo = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
@@ -33,11 +32,11 @@ final class SystemMonitor {
         return ((dUser + dSystem + dNice) / total) * 100.0
     }
 
-    /// Returns GPU utilization as a percentage (0-100) on Apple Silicon.
-    /// Falls back to 0 if unavailable.
+    // Only tested on apple silicon idk if this works for Intel macs
+
     func sampleGPU() -> Double {
         var iterator: io_iterator_t = 0
-        let matching = IOServiceMatching("IOAccelerator")
+        let matching = IOServiceMatching("IOAccelerator") 
         let result = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
         guard result == KERN_SUCCESS else { return 0 }
         defer { IOObjectRelease(iterator) }

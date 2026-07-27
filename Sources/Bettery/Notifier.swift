@@ -6,10 +6,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     private override init() {
         super.init()
-        // The delegate MUST be set before any notification could possibly arrive —
-        // otherwise willPresent isn't asked, and the system silently drops the
-        // banner because LSUIElement apps still count as "active" enough to
-        // trigger the default in-app suppression rule.
+        // GOTCHA: delegate must be set before any notification arrives, else
+        // LSUIElement's "active-enough" state silently suppresses the banner.
         UNUserNotificationCenter.current().delegate = self
     }
 
@@ -22,11 +20,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Async query of the OS-level permission state. Used by AppDelegate to
-    /// surface an in-app banner when the user has Bettery notifications enabled
-    /// but macOS has them blocked (otherwise notifyToggle / notifyFluctuation
-    /// fail silently and the user has no signal). Completion is on the main
-    /// queue for direct binding to @Published state.
+    // Used to surface an in-app banner when the OS has Bettery blocked —
+    // otherwise notifyToggle/notifyFluctuation fail silently. Completes on main.
     func checkAuthorizationStatus(completion: @escaping (UNAuthorizationStatus) -> Void) {
         UNUserNotificationCenter.current().getNotificationSettings { settings in
             DispatchQueue.main.async {
@@ -71,9 +66,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    // Without this, banners are dropped when our process is "active." Returning
-    // .banner forces them to surface; .list keeps them in Notification Center
-    // so the user can scroll back through recent toggles.
+    // GOTCHA: must return .banner; otherwise active-process suppression drops it.
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {

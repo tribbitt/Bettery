@@ -15,7 +15,6 @@ final class Settings: ObservableObject {
         static let gpuOff = "saverOffAtGPU"
         static let battOn = "saverOnAtBatt"
         static let saverWhileCharging = "saverOnWhileCharging"
-        static let iconStyle = "iconStyle"
         static let graphStandard = "graphStandardColorData"
         static let graphSleep = "graphSleepColorData"
         static let graphSaver = "graphSaverColorData"
@@ -24,6 +23,14 @@ final class Settings: ObservableObject {
         static let fillStandard = "fillStandardColorData"
         static let fillSaver = "fillSaverColorData"
         static let fillLowBatt = "fillLowBatteryColorData"
+        static let smileyCharging = "smileyChargingColorData"
+        static let smileyStandard = "smileyStandardColorData"
+        static let smileySaver = "smileySaverColorData"
+        static let smileyLowBatt = "smileyLowBatteryColorData"
+        static let smileyChargingAsset    = "smileyChargingAsset"
+        static let smileyStandardAsset    = "smileyStandardAsset"
+        static let smileySaverAsset       = "smileySaverAsset"
+        static let smileyLowBatteryAsset  = "smileyLowBatteryAsset"
         static let fontFamily = "fontFamily"
         static let darkIcon = "darkIcon"
         static let enableFill = "enableFill"
@@ -38,13 +45,9 @@ final class Settings: ObservableObject {
         static let warningBlink        = "warningBlinkEnabled"
     }
 
-    // MARK: - Defaults (constants used by both register-step and restore-buttons)
+    // MARK: - Defaults
 
-    // 10-point hysteresis band between on (75) and off (85) — cushions the
-    // edge-triggered auto-boost policy against load that wavers across the
-    // threshold. Users can collapse the band to 0 by setting on == off; the
-    // didSet clamp prevents the inverted (on > off) configuration but doesn't
-    // enforce a minimum gap.
+    // 10-point hysteresis (75/85) cushions edge-triggered policy from waver.
     static let defaultCPUOn: Double = 75
     static let defaultGPUOn: Double = 75
     static let defaultCPUOff: Double = 85
@@ -61,29 +64,38 @@ final class Settings: ObservableObject {
     static let defaultFillParty: Bool = false
     static let defaultWarningBlink: Bool = true
 
-    // Defaults match the previously hardcoded colors in BatteryGraphView.
+    // Graph palette (matches the menu-bar fill palette below).
     static let defaultStandardColor: Color = .white
     static let defaultSleepColor: Color    = Color(white: 0.45)
     static let defaultSaverColor: Color    = Color(red: 0.92, green: 0.74, blue: 0.10)
     static let defaultChargingColor: Color = Color(red: 0.10, green: 0.80, blue: 0.20)
 
-    // Menu bar fill defaults — same palette as the graph for visual consistency.
     static let defaultFillCharging:   Color = Color(red: 0.10, green: 0.80, blue: 0.20)
-    // Medium-light gray — contrasts with the white smiley on the PNG so the
-    // design stays visible. White would render the smiley invisible.
+    // Mid-gray so the white smiley stays visible against the fill rect.
     static let defaultFillStandard:   Color = Color(white: 0.65)
     static let defaultFillSaver:      Color = Color(red: 0.92, green: 0.74, blue: 0.10)
     static let defaultFillLowBattery: Color = Color(red: 0.94, green: 0.16, blue: 0.16)
 
+    // White matches pre-feature behavior (smiley PNG was already white).
+    static let defaultSmileyColor: Color = .white
+
+    static let defaultSmileyAsset:           String = "betterywhiteicon"
+    static let defaultLowBatterySmileyAsset: String = "betterywhitefrownicon"
+    struct SmileyAssetOption: Hashable {
+        let id: String        // PNG resource name in the package bundle
+        let label: String     // user-facing label in the Picker
+    }
+    static let availableSmileyAssets: [SmileyAssetOption] = [
+        .init(id: "betterywhiteicon",         label: "Smiley"),
+        .init(id: "betterywhiteuwuicon",      label: "UwU"),
+        .init(id: "betterywhiteangryuwuicon", label: "Angry UwU"),
+        .init(id: "betterywhiteangryicon",    label: "Angry"),
+        .init(id: "betterywhitefrownicon",    label: "Frown"),
+    ]
+
     // MARK: - Threshold settings
 
-    // The on/off pairs are clamped to on <= off so the policy can never end up
-    // in the inverted state (would mean "saver turns off below X% load AND
-    // turns on above Y% load" with X > Y, which has no valid load range). The
-    // clamp converges in one pass: once the invariant holds the reciprocal
-    // didSet is a no-op. didSet does NOT fire during initial assignment in
-    // init, so cross-reading the other property is safe even before its own
-    // init line runs.
+    // didSet clamps on<=off (single pass converges; init assignments skip didSet).
     @Published var saverOnAtCPU: Double {
         didSet {
             defaults.set(saverOnAtCPU, forKey: Keys.cpuOn)
@@ -110,33 +122,54 @@ final class Settings: ObservableObject {
     }
     @Published var saverOnAtBatt: Double { didSet { defaults.set(saverOnAtBatt, forKey: Keys.battOn) } }
     @Published var saverOnWhileCharging: Bool { didSet { defaults.set(saverOnWhileCharging, forKey: Keys.saverWhileCharging) } }
-    @Published var iconStyle: String { didSet { defaults.set(iconStyle, forKey: Keys.iconStyle) } }
 
-    // MARK: - Appearance settings
+    // MARK: - Appearance: graph colors
 
     @Published var graphStandardColor: Color { didSet { defaults.set(Self.encode(graphStandardColor), forKey: Keys.graphStandard) } }
     @Published var graphSleepColor: Color    { didSet { defaults.set(Self.encode(graphSleepColor),    forKey: Keys.graphSleep) } }
     @Published var graphSaverColor: Color    { didSet { defaults.set(Self.encode(graphSaverColor),    forKey: Keys.graphSaver) } }
     @Published var graphChargingColor: Color { didSet { defaults.set(Self.encode(graphChargingColor), forKey: Keys.graphCharging) } }
+
+    // MARK: - Appearance: menu-bar fill colors
+
     @Published var fillChargingColor: Color   { didSet { defaults.set(Self.encode(fillChargingColor),   forKey: Keys.fillCharging) } }
     @Published var fillStandardColor: Color   { didSet { defaults.set(Self.encode(fillStandardColor),   forKey: Keys.fillStandard) } }
     @Published var fillSaverColor: Color      { didSet { defaults.set(Self.encode(fillSaverColor),      forKey: Keys.fillSaver) } }
     @Published var fillLowBatteryColor: Color { didSet { defaults.set(Self.encode(fillLowBatteryColor), forKey: Keys.fillLowBatt) } }
+
+    // MARK: - Appearance: per-slot smiley color + asset
+
+    @Published var smileyChargingColor: Color    { didSet { defaults.set(Self.encode(smileyChargingColor),   forKey: Keys.smileyCharging) } }
+    @Published var smileyStandardColor: Color    { didSet { defaults.set(Self.encode(smileyStandardColor),   forKey: Keys.smileyStandard) } }
+    @Published var smileySaverColor: Color       { didSet { defaults.set(Self.encode(smileySaverColor),      forKey: Keys.smileySaver) } }
+    @Published var smileyLowBatteryColor: Color  { didSet { defaults.set(Self.encode(smileyLowBatteryColor), forKey: Keys.smileyLowBatt) } }
+    @Published var smileyChargingAsset: String   { didSet { defaults.set(smileyChargingAsset,   forKey: Keys.smileyChargingAsset) } }
+    @Published var smileyStandardAsset: String   { didSet { defaults.set(smileyStandardAsset,   forKey: Keys.smileyStandardAsset) } }
+    @Published var smileySaverAsset: String      { didSet { defaults.set(smileySaverAsset,      forKey: Keys.smileySaverAsset) } }
+    @Published var smileyLowBatteryAsset: String { didSet { defaults.set(smileyLowBatteryAsset, forKey: Keys.smileyLowBatteryAsset) } }
+
+    // MARK: - Appearance: toggles + font
+
     @Published var fontFamily: String         { didSet { defaults.set(fontFamily, forKey: Keys.fontFamily) } }
     @Published var darkIcon: Bool             { didSet { defaults.set(darkIcon, forKey: Keys.darkIcon) } }
     @Published var enableFill: Bool           { didSet { defaults.set(enableFill, forKey: Keys.enableFill) } }
-    @Published var enableSmiley: Bool         { didSet { defaults.set(enableSmiley,     forKey: Keys.enableSmiley) } }
-    @Published var autoBoost: Bool             { didSet { defaults.set(autoBoost,             forKey: Keys.autoBoost) } }
-    @Published var notificationsEnabled: Bool  { didSet { defaults.set(notificationsEnabled,  forKey: Keys.notificationsEnabled) } }
-    @Published var showPercentage: Bool        { didSet { defaults.set(showPercentage,         forKey: Keys.showPercentage) } }
-    // Per-state Party Mode flags. When the icon's current fill state has its
-    // flag on, the fill (or smiley if fill is disabled) cycles through the
-    // precomputed rainbow LUT instead of using its static color.
-    @Published var fillChargingParty: Bool     { didSet { defaults.set(fillChargingParty,      forKey: Keys.fillChargingParty) } }
-    @Published var fillStandardParty: Bool     { didSet { defaults.set(fillStandardParty,      forKey: Keys.fillStandardParty) } }
-    @Published var fillSaverParty: Bool        { didSet { defaults.set(fillSaverParty,         forKey: Keys.fillSaverParty) } }
-    @Published var fillLowBatteryParty: Bool   { didSet { defaults.set(fillLowBatteryParty,    forKey: Keys.fillLowBatteryParty) } }
-    @Published var warningBlinkEnabled: Bool   { didSet { defaults.set(warningBlinkEnabled,    forKey: Keys.warningBlink) } }
+    @Published var enableSmiley: Bool         { didSet { defaults.set(enableSmiley, forKey: Keys.enableSmiley) } }
+    @Published var showPercentage: Bool       { didSet { defaults.set(showPercentage, forKey: Keys.showPercentage) } }
+    @Published var warningBlinkEnabled: Bool  { didSet { defaults.set(warningBlinkEnabled, forKey: Keys.warningBlink) } }
+
+    // MARK: - Behavior
+
+    @Published var autoBoost: Bool             { didSet { defaults.set(autoBoost, forKey: Keys.autoBoost) } }
+    @Published var notificationsEnabled: Bool  { didSet { defaults.set(notificationsEnabled, forKey: Keys.notificationsEnabled) } }
+
+    // MARK: - Per-state Party Mode
+
+    // When the current slot's flag is on, the fill (or smiley if Fill is off)
+    // cycles through the precomputed rainbow LUT instead of its static color.
+    @Published var fillChargingParty: Bool   { didSet { defaults.set(fillChargingParty,   forKey: Keys.fillChargingParty) } }
+    @Published var fillStandardParty: Bool   { didSet { defaults.set(fillStandardParty,   forKey: Keys.fillStandardParty) } }
+    @Published var fillSaverParty: Bool      { didSet { defaults.set(fillSaverParty,      forKey: Keys.fillSaverParty) } }
+    @Published var fillLowBatteryParty: Bool { didSet { defaults.set(fillLowBatteryParty, forKey: Keys.fillLowBatteryParty) } }
 
     private init() {
         defaults.register(defaults: [
@@ -146,7 +179,6 @@ final class Settings: ObservableObject {
             Keys.gpuOff: Self.defaultGPUOff,
             Keys.battOn: Self.defaultBattOn,
             Keys.saverWhileCharging: Self.defaultSaverWhileCharging,
-            Keys.iconStyle: "black",
             Keys.fontFamily: Self.defaultFontFamily,
             Keys.darkIcon: Self.defaultDarkIcon,
             Keys.enableFill: Self.defaultEnableFill,
@@ -158,7 +190,11 @@ final class Settings: ObservableObject {
             Keys.fillStandardParty:     Self.defaultFillParty,
             Keys.fillSaverParty:        Self.defaultFillParty,
             Keys.fillLowBatteryParty:   Self.defaultFillParty,
-            Keys.warningBlink:          Self.defaultWarningBlink
+            Keys.warningBlink:          Self.defaultWarningBlink,
+            Keys.smileyChargingAsset:    Self.defaultSmileyAsset,
+            Keys.smileyStandardAsset:    Self.defaultSmileyAsset,
+            Keys.smileySaverAsset:       Self.defaultSmileyAsset,
+            Keys.smileyLowBatteryAsset:  Self.defaultLowBatterySmileyAsset,
         ])
         self.saverOnAtCPU         = defaults.double(forKey: Keys.cpuOn)
         self.saverOnAtGPU         = defaults.double(forKey: Keys.gpuOn)
@@ -166,7 +202,6 @@ final class Settings: ObservableObject {
         self.saverOffAtGPU        = defaults.double(forKey: Keys.gpuOff)
         self.saverOnAtBatt        = defaults.double(forKey: Keys.battOn)
         self.saverOnWhileCharging = defaults.bool(forKey: Keys.saverWhileCharging)
-        self.iconStyle            = defaults.string(forKey: Keys.iconStyle) ?? "black"
         self.fontFamily           = defaults.string(forKey: Keys.fontFamily) ?? Self.defaultFontFamily
         self.graphStandardColor   = Self.decode(defaults.data(forKey: Keys.graphStandard), fallback: Self.defaultStandardColor)
         self.graphSleepColor      = Self.decode(defaults.data(forKey: Keys.graphSleep),    fallback: Self.defaultSleepColor)
@@ -176,6 +211,14 @@ final class Settings: ObservableObject {
         self.fillStandardColor    = Self.decode(defaults.data(forKey: Keys.fillStandard),  fallback: Self.defaultFillStandard)
         self.fillSaverColor       = Self.decode(defaults.data(forKey: Keys.fillSaver),     fallback: Self.defaultFillSaver)
         self.fillLowBatteryColor  = Self.decode(defaults.data(forKey: Keys.fillLowBatt),   fallback: Self.defaultFillLowBattery)
+        self.smileyChargingColor   = Self.decode(defaults.data(forKey: Keys.smileyCharging), fallback: Self.defaultSmileyColor)
+        self.smileyStandardColor   = Self.decode(defaults.data(forKey: Keys.smileyStandard), fallback: Self.defaultSmileyColor)
+        self.smileySaverColor      = Self.decode(defaults.data(forKey: Keys.smileySaver),    fallback: Self.defaultSmileyColor)
+        self.smileyLowBatteryColor = Self.decode(defaults.data(forKey: Keys.smileyLowBatt),  fallback: Self.defaultSmileyColor)
+        self.smileyChargingAsset   = defaults.string(forKey: Keys.smileyChargingAsset)   ?? Self.defaultSmileyAsset
+        self.smileyStandardAsset   = defaults.string(forKey: Keys.smileyStandardAsset)   ?? Self.defaultSmileyAsset
+        self.smileySaverAsset      = defaults.string(forKey: Keys.smileySaverAsset)      ?? Self.defaultSmileyAsset
+        self.smileyLowBatteryAsset = defaults.string(forKey: Keys.smileyLowBatteryAsset) ?? Self.defaultLowBatterySmileyAsset
         self.darkIcon             = defaults.bool(forKey: Keys.darkIcon)
         self.enableFill           = defaults.bool(forKey: Keys.enableFill)
         self.enableSmiley         = defaults.bool(forKey: Keys.enableSmiley)
@@ -200,6 +243,14 @@ final class Settings: ObservableObject {
         fillStandardColor   = Self.defaultFillStandard
         fillSaverColor      = Self.defaultFillSaver
         fillLowBatteryColor = Self.defaultFillLowBattery
+        smileyChargingColor   = Self.defaultSmileyColor
+        smileyStandardColor   = Self.defaultSmileyColor
+        smileySaverColor      = Self.defaultSmileyColor
+        smileyLowBatteryColor = Self.defaultSmileyColor
+        smileyChargingAsset   = Self.defaultSmileyAsset
+        smileyStandardAsset   = Self.defaultSmileyAsset
+        smileySaverAsset      = Self.defaultSmileyAsset
+        smileyLowBatteryAsset = Self.defaultLowBatterySmileyAsset
         fillChargingParty   = Self.defaultFillParty
         fillStandardParty   = Self.defaultFillParty
         fillSaverParty      = Self.defaultFillParty
@@ -219,13 +270,10 @@ final class Settings: ObservableObject {
         restoreDefaultColors()
     }
 
-    // MARK: - SwiftUI Font helper
+    // MARK: - Font helper
 
-    /// Returns a Font for the user's chosen family. The four leading tags map
-    /// onto Font.Design variants of the system font (so weight is respected);
-    /// anything else is treated as an installed font family name from
-    /// NSFontManager and rendered via Font.custom (weight is ignored for those —
-    /// custom fonts pick their own weights via face names).
+    // Four reserved tags → system font with Design variant (weight honored).
+    // Anything else is treated as an installed family via Font.custom (weight ignored).
     func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
         switch fontFamily {
         case "system":     return .system(size: size, weight: weight, design: .default)
@@ -237,9 +285,7 @@ final class Settings: ObservableObject {
     }
 
     // MARK: - Color persistence
-    //
-    // SwiftUI Color isn't directly Codable. Round-trip via NSColor + NSKeyedArchiver
-    // — preserves any color space the user picked in NSColorPanel.
+    // Round-trip via NSColor + NSKeyedArchiver (preserves NSColorPanel color space).
 
     private static func encode(_ color: Color) -> Data {
         let ns = NSColor(color)
@@ -255,9 +301,8 @@ final class Settings: ObservableObject {
 }
 
 // MARK: - Slot-keyed bindings
-// Used so views can ForEach over FillSlot.allCases without each row
-// hand-naming the field. FillSlot itself is defined in Views.swift so it
-// can be referenced from SwiftUI and AppKit code uniformly.
+// Lets views ForEach over FillSlot.allCases without per-row hand-naming.
+// FillSlot is defined in Views.swift for shared SwiftUI/AppKit access.
 
 extension Settings {
     func fillColor(for slot: FillSlot) -> Binding<Color> {
@@ -268,6 +313,30 @@ extension Settings {
         case .lowBattery: return Binding(get: { self.fillLowBatteryColor }, set: { self.fillLowBatteryColor = $0 })
         }
     }
+    func smileyColor(for slot: FillSlot) -> Binding<Color> {
+        switch slot {
+        case .charging:   return Binding(get: { self.smileyChargingColor },   set: { self.smileyChargingColor = $0 })
+        case .standard:   return Binding(get: { self.smileyStandardColor },   set: { self.smileyStandardColor = $0 })
+        case .saver:      return Binding(get: { self.smileySaverColor },      set: { self.smileySaverColor = $0 })
+        case .lowBattery: return Binding(get: { self.smileyLowBatteryColor }, set: { self.smileyLowBatteryColor = $0 })
+        }
+    }
+    func smileyAsset(for slot: FillSlot) -> Binding<String> {
+        switch slot {
+        case .charging:   return Binding(get: { self.smileyChargingAsset },    set: { self.smileyChargingAsset = $0 })
+        case .standard:   return Binding(get: { self.smileyStandardAsset },    set: { self.smileyStandardAsset = $0 })
+        case .saver:      return Binding(get: { self.smileySaverAsset },       set: { self.smileySaverAsset = $0 })
+        case .lowBattery: return Binding(get: { self.smileyLowBatteryAsset },  set: { self.smileyLowBatteryAsset = $0 })
+        }
+    }
+    func smileyAssetName(for slot: FillSlot) -> String {
+        switch slot {
+        case .charging:   return smileyChargingAsset
+        case .standard:   return smileyStandardAsset
+        case .saver:      return smileySaverAsset
+        case .lowBattery: return smileyLowBatteryAsset
+        }
+    }
     func partyFlag(for slot: FillSlot) -> Binding<Bool> {
         switch slot {
         case .charging:   return Binding(get: { self.fillChargingParty },   set: { self.fillChargingParty = $0 })
@@ -276,7 +345,7 @@ extension Settings {
         case .lowBattery: return Binding(get: { self.fillLowBatteryParty }, set: { self.fillLowBatteryParty = $0 })
         }
     }
-    /// Read-only for the icon renderer's hot path — avoids Binding overhead.
+    // Hot-path read (avoids Binding boxing).
     func isParty(for slot: FillSlot) -> Bool {
         switch slot {
         case .charging:   return fillChargingParty

@@ -2,18 +2,13 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 
-// MARK: - Battery graph: continuous area chart, colored by battery state.
-//
-// The graph is a filled area whose color tracks the battery's mode at each
-// moment (charging / saver / normal). Consecutive samples with the same
-// state are merged into a single Path so each color region is one draw call
-// and color transitions land precisely at the sample where the mode changed.
+// MARK: - Battery graph
+// Filled area chart colored by battery mode. Consecutive same-state samples
+// are merged into one Path per region (one draw call, exact transition x).
 
-// segments() walks ~17k samples + builds Paths + scans sleep intervals — fine
-// once per data tick, expensive at SwiftUI's render-cycle rate (any unrelated
-// setting toggle invalidates the body, which used to drag segments along too).
-// Cache by the actual inputs the output depends on; everything else (autoBoost,
-// fillColors, smiley flags, etc.) re-renders the graph but reuses cached segs.
+// Caches segments() output — ~17k samples + Paths + sleep scan, fine once per
+// tick but expensive at SwiftUI's render rate (unrelated toggles invalidate
+// the body). Cache key includes only the inputs segments actually depends on.
 private final class SegmentCache {
     struct Key: Equatable {
         let samplesCount: Int
@@ -49,14 +44,9 @@ struct BatteryGraphView: View {
     private let windowDuration: TimeInterval = 24 * 3600   // 24-hour sliding window
 
     var body: some View {
-        // `now` is pinned to the latest sample's timestamp (not `Date()`) so
-        // body's captured inputs only change when a new sample arrives — once
-        // per 5-sec tick instead of on every CA transaction. Without this,
-        // Party Mode's CAKeyframeAnimation drives SwiftUI's runloop observer
-        // at ~60Hz, body re-evaluates 60×/sec, `Date()` returns a new value
-        // each time, and segments()/Canvas/Path rebuilds storm the CPU
-        // (measured 4% sustained, vs ~0.8% with this pin in place).
-        // 5-sec lag on a 24h x-axis is sub-pixel — invisible.
+        // Pin `now` to the latest sample, not Date() — Party Mode's CA loop
+        // re-evals body at 60Hz; without pinning, segments rebuilds every
+        // frame (~4% CPU vs ~0.8%). 5-sec lag on a 24h axis is sub-pixel.
         let now         = history.samples.last?.timestamp ?? Date()
         let windowStart = now.addingTimeInterval(-windowDuration)
 
@@ -101,8 +91,7 @@ struct BatteryGraphView: View {
                                        style: StrokeStyle(lineWidth: 0.9, lineJoin: .round))
                         }
                     }
-                    // Awake macOS-history segments: gray crosshatch overlay,
-                    // clipped to each polygon so the pattern follows the data line.
+                    // Awake pmset segments: dark crosshatch overlay, clipped to polygon.
                     Canvas { ctx, size in
                         for seg in segs where seg.crosshatched && !seg.isSleep {
                             ctx.drawLayer { layer in
@@ -114,11 +103,8 @@ struct BatteryGraphView: View {
                             }
                         }
                     }
-                    // Sleep segments: user-picked gray fill + thin dimmed-white
-                    // diagonal lines, all clipped to the polygon shape — so the
-                    // pattern stops at the data line instead of running full
-                    // chart height. Fill is fully opaque (no .opacity modifier)
-                    // so the awake-segment fills beneath don't bleed through.
+                    // Sleep segments: opaque gray fill + dim-white hatch, clipped
+                    // to the polygon so the pattern stops at the data line.
                     Canvas { ctx, size in
                         for seg in segs where seg.isSleep {
                             ctx.fill(seg.path, with: .color(settings.graphSleepColor))
@@ -153,10 +139,8 @@ struct BatteryGraphView: View {
         let topEdge: Path           // just the data-line portion, used for the glass highlight
     }
 
-    /// Live samples spaced 5 sec apart should never have a gap this large unless
-    /// the system itself went down — used as a fallback sleep detector when
-    /// pmset's explicit Sleep/Wake events are missing (e.g., aged out of the
-    /// log, or crash-truncated). Explicit pmset sleep is preferred.
+    // Fallback sleep detector when pmset events are missing (aged off log tail).
+    // 5-sec live samples can only gap this wide if the system went down.
     private let liveGapSleepThreshold: TimeInterval = 30 * 60
 
     private func segments(width: CGFloat, height: CGFloat,
@@ -172,9 +156,8 @@ struct BatteryGraphView: View {
             sleepIntervals.contains { $0.start <= t && t < $0.end }
         }
 
-        // Each link is classified by (color, crosshatched, isSleep). A run merges
-        // consecutive same-classification links into one polygon — eliminates
-        // anti-aliasing seams between adjacent independently-filled trapezoids.
+        // GOTCHA: merge same-classification links into one polygon — separate
+        // adjacent trapezoids would leave hairline anti-aliasing seams.
         struct Run {
             let color: Color
             let crosshatched: Bool
@@ -186,17 +169,14 @@ struct BatteryGraphView: View {
         for i in 0..<(samples.count - 1) {
             let a = samples[i]
             let b = samples[i + 1]
-            // Midpoint classification: the segment is sleep if its center lies
-            // inside a sleep interval. Avoids splitting tiny boundary slivers.
+            // Midpoint classification — avoids splitting tiny boundary slivers.
             let midEpoch = (a.timestamp.timeIntervalSince1970 + b.timestamp.timeIntervalSince1970) / 2
             let mid = Date(timeIntervalSince1970: midEpoch)
             let segIsSleep = isSleepAt(mid)
-            // Crosshatch overlay applies to awake pmset segments only — sleep
-            // segments get their own (white) overlay and shouldn't double-stack.
+            // Awake pmset segments crosshatch; sleep gets its own overlay.
             let segCrosshatched = !segIsSleep && (a.source == .event || b.source == .event)
-            // Historical (pmset) segments don't know which mode the user was in,
-            // so color by battery delta: rising = charging green, flat/falling = normal white.
-            // Live segments retain the recorded state's color.
+            // pmset history has no recorded state — color by battery delta.
+            // Live segments keep the recorded state's color.
             let segColor: Color = segCrosshatched
                 ? (b.percentage > a.percentage ? chargingColor : normalColor)
                 : stateColor(a.state)
@@ -234,7 +214,7 @@ struct BatteryGraphView: View {
                                isSleep: run.isSleep,
                                path: path, topEdge: top))
         }
-        // Final segment: extend the most recent sample horizontally to "now".
+        // Extend the latest sample horizontally to "now".
         if let last = samples.last {
             let lastX = xFor(last.timestamp)
             let nowX = xFor(now)
@@ -258,10 +238,7 @@ struct BatteryGraphView: View {
         return out
     }
 
-    /// Combines pmset's explicit Sleep → Wake intervals with a heuristic
-    /// fallback: any live-to-live gap over 30 min. Our 5-sec timer can only
-    /// stop firing if the system itself went down, so such a gap is real sleep
-    /// even when pmset's explicit events have aged off the log tail.
+    // pmset intervals + heuristic: any live-to-live gap >30 min is sleep.
     private func combinedSleepIntervals(samples: [BatterySample]) -> [SleepInterval] {
         var intervals: [SleepInterval] = history.sleepIntervals
         var lastLive: Date? = nil
@@ -275,16 +252,14 @@ struct BatteryGraphView: View {
         return intervals
     }
 
-    /// Diagonal hatch lines running bottom-left → top-right (slope −1 in
-    /// screen coords). Each line is parallel; perpendicular spacing is ~6px.
-    /// The caller is expected to have clipped the context to the target shape.
+    // Bottom-left → top-right hatch lines, ~6px perpendicular spacing. Caller
+    // clips the context to the target shape.
     private func drawDiagonalHatch(in ctx: inout GraphicsContext, size: CGSize,
                                     color: Color, opacity: Double, lineWidth: CGFloat) {
         let spacing: CGFloat = 6
         let step = spacing * sqrt(2)
         let style = StrokeStyle(lineWidth: lineWidth)
-        // c = the line's x-coordinate at the bottom edge; line ends at (c + H, 0).
-        // Range from −H (line ends at origin) to W (line starts at top-right corner).
+        // c = line's x at bottom edge; line ends at (c + H, 0). Range −H…W.
         var c: CGFloat = -size.height
         while c <= size.width {
             var line = Path()
@@ -295,8 +270,7 @@ struct BatteryGraphView: View {
         }
     }
 
-    // MARK: - Colors
-    // All four pull from Settings so the Appearance pickers take effect.
+    // MARK: - Colors (live-bound to the Appearance pickers).
     private var chargingColor: Color { settings.graphChargingColor }
     private var saverColor:    Color { settings.graphSaverColor }
     private var normalColor:   Color { settings.graphStandardColor }
@@ -309,8 +283,7 @@ struct BatteryGraphView: View {
         }
     }
 
-    // Cached once — DateFormatter allocation is not free, and the format is
-    // fixed ("HH" — 24-hour) so there's no reason to rebuild it per render.
+    // DateFormatter alloc isn't free; cache the fixed "HH" formatter.
     private static let hourFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH"
@@ -318,7 +291,7 @@ struct BatteryGraphView: View {
         return f
     }()
 
-    /// Draws x-axis hour labels using Canvas for pixel-exact placement.
+    // Pixel-exact hour labels via Canvas.
     private func xAxisCanvas(width: CGFloat, windowStart: Date, now: Date) -> some View {
         let ticks = hourTicks(windowStart: windowStart, now: now)
         let fmt   = Self.hourFormatter
@@ -331,9 +304,7 @@ struct BatteryGraphView: View {
                         .font(.system(size: 8, weight: .regular, design: .monospaced))
                         .foregroundColor(.secondary)
                 )
-                // Center-anchor by default so the label sits visually at its actual
-                // time. Only shift to edge-anchor when the label would clip off the
-                // window — i.e., when it's within ~3% (≈14 min) of either edge.
+                // Center-anchor except within ~3% of either edge (would clip).
                 let anchor: UnitPoint
                 if      frac < 0.03 { anchor = .topLeading  }
                 else if frac > 0.97 { anchor = .topTrailing }
@@ -343,10 +314,8 @@ struct BatteryGraphView: View {
         }
     }
 
-    /// Hour ticks every 4 hours strictly inside the 24-hour window.
-    /// At ~256px of usable width, hourly ticks would overlap; every-4h yields
-    /// 5–6 well-spaced labels (00, 04, 08, 12, 16, 20). The right edge is left
-    /// unlabelled so it slides naturally with "now."
+    // Every-4h labels at hour boundaries (00, 04, 08, 12, 16, 20). Hourly
+    // would overlap at the ~256px width; right edge slides freely with "now".
     private func hourTicks(windowStart: Date, now: Date) -> [Date] {
         let cal = Calendar.current
         guard var t = cal.nextDate(after: windowStart,
@@ -373,16 +342,14 @@ struct OptionsView: View {
     @State private var showThresholds = false
     @State private var showAppearance = false
     @State private var appearanceTab: AppearanceTab = .graph
-    // Initial value is a placeholder — the real status is loaded in .onAppear.
-    // The previous form (`= SMAppService.mainApp.status == .enabled`) fired an
-    // XPC call (smd → mach_msg) on every OptionsView struct init, which SwiftUI
-    // does on every body re-eval — measured ~0.4% CPU sustained while the
-    // panel was visible (8 of 142 active samples in profiling).
+    // Placeholder — real status loads in .onAppear. Calling SMAppService here
+    // would XPC on every body re-eval (~0.4% CPU sustained).
     @State private var launchAtLogin: Bool = false
 
     private enum AppearanceTab: String, CaseIterable {
         case graph = "Graph"
         case fill = "Fill"
+        case smiley = "Smiley"
     }
 
     private func setLaunchAtLogin(_ on: Bool) {
@@ -408,9 +375,7 @@ struct OptionsView: View {
             toggleRow(label: "Notifications", value: $settings.notificationsEnabled)
                 .padding(.bottom, 4)
 
-            // Only surface the macOS-blocked warning when the user actively
-            // wants notifications — silent otherwise so the banner doesn't
-            // appear for users who deliberately disabled the Bettery toggle.
+            // Only warn when the user wants notifications but the OS blocks them.
             if settings.notificationsEnabled && appState.notificationsBlocked {
                 notificationsBlockedBanner
             }
@@ -462,6 +427,13 @@ struct OptionsView: View {
                                 }
                             }
                         }
+                    case .smiley:
+                        // No party flags on smiley rows — clear activeFillSlot so the
+                        // color panel's accessory binds to nothing on open.
+                        let clearSlot = { appState.activeFillSlot = nil }
+                        ForEach(FillSlot.allCases, id: \.self) { slot in
+                            smileyRow(slot: slot, onActivate: clearSlot)
+                        }
                     }
 
                     FontPickerRow(
@@ -489,7 +461,7 @@ struct OptionsView: View {
 
             Divider()
 
-            // Battery Settings — opens the system Battery preferences pane.
+            // System Battery pane.
             Button {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.battery") {
                     NSWorkspace.shared.open(url)
@@ -505,7 +477,6 @@ struct OptionsView: View {
 
             Divider().padding(.vertical, 4)
 
-            // Same plain-row visual style as the System Battery row above.
             Button {
                 settings.restoreDefaultSettings()
             } label: {
@@ -519,17 +490,14 @@ struct OptionsView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
-        // One XPC call on appear, not one per body re-eval.
+        // One XPC on appear, not per body re-eval.
         .onAppear { launchAtLogin = (SMAppService.mainApp.status == .enabled) }
     }
 
-    /// Banner shown beneath the Notifications toggle when macOS has blocked
-    /// the permission. Mirrors the sudoers banner pattern up top: a single
-    /// tap target that opens the relevant System Settings pane.
+    // Inline banner — opens the Notifications pane when macOS has blocked us.
     private var notificationsBlockedBanner: some View {
         Button {
-            // Apple doesn't expose a public deep-link to a per-app Notifications
-            // page; the user lands on the Notifications list and selects Bettery.
+            // No public deep-link to a per-app page; lands on the list.
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
                 NSWorkspace.shared.open(url)
             }
@@ -556,8 +524,7 @@ struct OptionsView: View {
         .padding(.bottom, 4)
     }
 
-    // Header row with chevron — mirrors the style of the outer Options toggle so
-    // nested sub-lists feel native rather than DisclosureGroup-formal.
+    // Disclosure header — chevron + tap target.
     private func sectionHeader(label: String, expanded: Binding<Bool>) -> some View {
         Button {
             expanded.wrappedValue.toggle()
@@ -607,16 +574,8 @@ struct OptionsView: View {
         .padding(.vertical, 5)
     }
 
-    private func groupLabel(_ text: String) -> some View {
-        Text(text)
-            .font(settings.font(size: 10, weight: .semibold))
-            .foregroundColor(.secondary)
-            .textCase(.uppercase)
-    }
-
-    /// Color picker row. `onActivate` fires the instant the swatch is
-    /// pressed, *before* NSColorPanel opens — used to set the active slot so
-    /// the panel's accessory view binds to the right Party Mode flag.
+    // onActivate fires before NSColorPanel opens — sets activeFillSlot so the
+    // panel's accessory binds to the right per-slot Party flag.
     private func colorRow(label: String, binding: Binding<Color>, onActivate: @escaping () -> Void = {}) -> some View {
         HStack {
             Text(label)
@@ -627,32 +586,42 @@ struct OptionsView: View {
         }
     }
 
+    // Per-slot row: label + asset Picker + color picker.
+    private func smileyRow(slot: FillSlot, onActivate: @escaping () -> Void = {}) -> some View {
+        HStack {
+            Text(slot.rawValue)
+                .font(settings.font(size: 12))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Picker("", selection: settings.smileyAsset(for: slot)) {
+                ForEach(Settings.availableSmileyAssets, id: \.id) { opt in
+                    Text(opt.label).tag(opt.id)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 110)
+            ActivatingColorPicker(color: settings.smileyColor(for: slot), onActivate: onActivate)
+                .frame(width: 44, height: 22)
+        }
+    }
+
 }
 
-/// Extracted from OptionsView so SwiftUI's `.equatable()` modifier can skip
-/// rebuilding the ~400-item ForEach when only the selection matters. Without
-/// this, every unrelated Settings toggle (autoBoost, fillColor, etc.)
-/// invalidated OptionsView's body, which rebuilt the entire Picker —
-/// iterating every installed font family on each render (~10 samples per
-/// 5-sec window in profiling). With Equatable conformance on `currentFont`,
-/// SwiftUI reuses the prior body output whenever the user's font choice
-/// hasn't changed.
+// Equatable so .equatable() can skip rebuilding the ~400-item ForEach when
+// only currentFont matters. Without this, any unrelated Settings change
+// rebuilt the full installed-fonts Picker (~10 samples per 5-sec window).
 struct FontPickerRow: View, Equatable {
     let currentFont: String
     let labelFont: Font
     let onSelect: (String) -> Void
 
-    // Cached once for the app lifetime — enumerating installed fonts isn't
-    // free, and the list is stable. Sorted for stable picker order.
+    // Enumerating installed fonts isn't free; the list is stable.
     private static let installedFontFamilies: [String] = NSFontManager.shared
         .availableFontFamilies
         .sorted()
 
+    // labelFont is a pure function of currentFont, so comparing both is redundant.
     static func == (lhs: FontPickerRow, rhs: FontPickerRow) -> Bool {
-        // Only the selection drives a re-render. labelFont is a pure function
-        // of fontFamily (Settings.font(size:weight:) dispatches only on
-        // fontFamily), so currentFont changing implies labelFont changing —
-        // no need to compare labelFont separately. Closures aren't compared.
         lhs.currentFont == rhs.currentFont
     }
 
@@ -715,8 +684,7 @@ struct MainMenuView: View {
 
             Divider()
 
-            // Prominent setup banner — sudo toggles prompt for password every time
-            // until this is installed, so we surface it at the top, not behind a dropdown.
+            // Prominent setup banner — without sudoers, every toggle prompts for password.
             if !sudoersInstalled {
                 Button {
                     if onInstallSudoers() { sudoersInstalled = true }
@@ -742,7 +710,6 @@ struct MainMenuView: View {
                 Divider()
             }
 
-            // Power source — read-only status row
             HStack {
                 Text("Power Source")
                     .font(settings.font(size: 13))
@@ -756,8 +723,7 @@ struct MainMenuView: View {
 
             Divider()
 
-            // Apps using significant energy — list of icons + names, or fallback.
-            // When empty, the fallback line is self-describing — header would be redundant.
+            // Significant-energy apps. The empty-state line stands alone — no header above it.
             VStack(alignment: .leading, spacing: 6) {
                 if state.significantApps.isEmpty {
                     Text("No Apps Using Significant Energy")
@@ -773,8 +739,7 @@ struct MainMenuView: View {
                                     .resizable()
                                     .frame(width: 16, height: 16)
                             } else {
-                                // Keep alignment consistent when an app has no icon.
-                                Color.clear.frame(width: 16, height: 16)
+                                Color.clear.frame(width: 16, height: 16)   // align with iconed rows
                             }
                             Text(app.name)
                                 .font(settings.font(size: 12))
@@ -795,7 +760,6 @@ struct MainMenuView: View {
 
             Divider()
 
-            // Options — full-width tap target
             Button {
                 showOptions.toggle()
             } label: {
@@ -853,9 +817,7 @@ struct MainMenuView: View {
         )
     }
 
-    /// Full-width tap-target row used for Low-Power Mode / Battery Settings /
-    /// Quit. `trailing` defaults to nothing, so simple text-only rows don't
-    /// need to specify it.
+    // Full-width row used for Low-Power Mode / Quit / etc.
     private func menuRow<Trailing: View>(
         label: String,
         verticalPadding: CGFloat = 9,
@@ -876,12 +838,8 @@ struct MainMenuView: View {
         .buttonStyle(MenuRowButtonStyle())
     }
 
-    /// Ask the app to quit gracefully via NSRunningApplication.terminate(),
-    /// which sends a "Quit" Apple Event — works without special perms for most
-    /// regular apps. If the request can't be sent (daemon, no longer running,
-    /// sandboxed restriction), fall back to surfacing Activity Monitor so the
-    /// user can deal with it manually. (Activity Monitor has no public API for
-    /// pre-selecting a PID, so we just bring it forward.)
+    // Graceful Apple Event quit; falls back to surfacing Activity Monitor
+    // (no public API to pre-select a PID there).
     private func closeOrReveal(_ app: EnergyApp) {
         if let running = NSRunningApplication(processIdentifier: app.pid),
            running.terminate() {
@@ -896,10 +854,9 @@ struct MainMenuView: View {
 
 // MARK: - Native vibrancy background
 
-/// NSColorWell subclass that fires `onActivate` on `mouseDown` — runs
-/// *before* super, so by the time NSColorPanel.shared opens we've already
-/// set the active slot. SwiftUI's ColorPicker doesn't expose an open hook
-/// and `.simultaneousGesture` is swallowed by NSColorWell's own handling.
+// Fires onActivate before super so activeFillSlot is set when NSColorPanel
+// opens. SwiftUI's ColorPicker has no open hook; .simultaneousGesture is
+// swallowed by NSColorWell.
 final class ActivatingColorWell: NSColorWell {
     var onActivate: (() -> Void)?
     override func mouseDown(with event: NSEvent) {
@@ -932,16 +889,14 @@ struct ActivatingColorPicker: NSViewRepresentable {
         init(color: Binding<Color>) { _color = color }
         @objc func colorChanged(_ sender: NSColorWell) {
             let new = Color(nsColor: sender.color)
-            // Cheap idempotency guard: if SwiftUI rebinds the same value mid-sync,
-            // assigning back triggers another updateNSView pass.
+            // Idempotency: skip assignment if value is unchanged, else updateNSView re-fires.
             if NSColor(color) != sender.color { color = new }
         }
     }
 }
 
-/// Accessory strip mounted at the bottom of NSColorPanel — bound to the
-/// per-slot Party flag for the picker that's currently open. AppDelegate
-/// rebuilds the hosting view whenever appState.activeFillSlot changes.
+// Accessory strip at the bottom of NSColorPanel — Party toggle for the
+// currently open slot. AppDelegate rebuilds it when activeFillSlot changes.
 struct ColorPanelAccessory: View {
     @ObservedObject var settings: Settings
     let slot: FillSlot
@@ -974,9 +929,6 @@ struct VisualEffectBlur: NSViewRepresentable {
 
 // MARK: - Shared app state
 
-/// Identifies which fill slot's color picker is currently open in the
-/// system NSColorPanel. Drives which Party Mode toggle the panel's
-/// accessory view binds to.
 enum FillSlot: String, CaseIterable {
     case charging      = "Charging"
     case standard      = "Normal"
@@ -988,12 +940,8 @@ final class AppState: ObservableObject {
     @Published var saverOn: Bool = false
     @Published var powerSource: String = "—"
     @Published var significantApps: [EnergyApp] = []
-    // nil = no fill picker currently open; AppDelegate observes and updates
-    // NSColorPanel.shared.accessoryView accordingly.
+    // Which color picker is currently open (drives NSColorPanel accessory binding).
     @Published var activeFillSlot: FillSlot? = nil
-    // True iff macOS has explicitly denied notifications for Bettery — drives
-    // the inline "blocked" banner under the Notifications toggle. Stays false
-    // for .notDetermined / .authorized / .provisional / .ephemeral so we don't
-    // warn before the first auth check returns, or for the happy path.
+    // True only on .denied — silent for .notDetermined / .authorized / etc.
     @Published var notificationsBlocked: Bool = false
 }

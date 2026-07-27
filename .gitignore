@@ -14,6 +14,9 @@ DerivedData/
 # Built app (distributed separately)
 *.app
 
+# Stray compiled binary in source tree (build artifact of SystemMonitor.swift)
+Sources/Bettery/SystemMonitor
+
 # Local dev session files
 .claude/
 CLAUDE.md
