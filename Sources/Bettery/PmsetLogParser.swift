@@ -24,7 +24,7 @@ enum PmsetLogParser {
             // The clock can have been set back since an event.
             let window = start.timeIntervalSince1970...max(start, Date()).timeIntervalSince1970
             guard let events = streamEvents(in: window, command: command, timeLimit: timeLimit) else { return nil }
-            return Log(samples: samples(from: events), sleepIntervals: sleepIntervals(from: events))
+            return Log(samples: samples(from: events), sleepIntervals: sleepIntervals(from: events, in: window))
         }
     }
 
@@ -32,7 +32,13 @@ enum PmsetLogParser {
 
     private struct RawEvent {
         let date: Date
-        let type: String         // "Sleep", "Wake", "DarkWake", "Assertions", …
+        let change: Change?
+        let power: Power?       // nil before the window
+    }
+
+    private enum Change { case sleep, awake }
+
+    private struct Power {
         let percentage: Double
         let charging: Bool
     }
@@ -54,8 +60,9 @@ enum PmsetLogParser {
             return nil
         }
         try? pipe.fileHandleForWriting.close()
-        // Ending the process also ends the read loop below.
-        let limit = DispatchWorkItem { task.terminate() }
+        // Ending the process also ends the read loop below. Not terminate(), which a process
+        // can ignore, or answer with a normal exit in the middle of the log.
+        let limit = DispatchWorkItem { if task.isRunning { kill(task.processIdentifier, SIGKILL) } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeLimit, execute: limit)
 
         let fd = pipe.fileHandleForReading.fileDescriptor
@@ -101,24 +108,38 @@ enum PmsetLogParser {
     }
 
     // Parses lines of the form:
-    //   2026-12-28 22:04:08 -0800 Assertions ... Using AC(Charge: 100)
-    //   2026-12-28 22:04:08 -0800 Sleep      ... Using Batt (Charge:95)
+    //   2026-12-28 22:04:08 -0800 Assertions          \t... Using AC(Charge: 100)
+    //   2026-12-28 22:04:08 -0800 Sleep               \t... Using Batt (Charge:95)
     private static func parseLine(_ bytes: ArraySlice<UInt8>, window: ClosedRange<TimeInterval>) -> RawEvent? {
-        // Must have at least the 25-byte timestamp + space + event + "Using ".
+        // Must have at least the 25-byte timestamp + space + event.
         guard bytes.count >= 40 else { return nil }
-        // Fast pre-check before touching timestamp or String: look for "Using ".
+        let change = change(bytes), power = power(bytes)
+        // A sleep can begin before the window, so those lines count from the start of the log.
+        guard change != nil || power != nil,
+              let epoch = parseTimestamp(bytes, at: bytes.startIndex), epoch <= window.upperBound,
+              change != nil || epoch >= window.lowerBound else { return nil }
+        return RawEvent(date: Date(timeIntervalSince1970: epoch), change: change,
+                        power: epoch >= window.lowerBound ? power : nil)
+    }
+
+    // GOTCHA: DarkWake fires every ~15-30 min during sleep (keepalive/BT/push) and does NOT
+    // end a sleep period. Taking it for a wake removes 90%+ of a night's sleep.
+    private static func change(_ bytes: ArraySlice<UInt8>) -> Change? {
+        // The type ends at a tab. It can have spaces: "Wake Requests" is not a wake.
+        let start = bytes.startIndex + 26
+        guard let tab = bytes[start...].firstIndex(of: 0x09) else { return nil }
+        switch String(decoding: bytes[start..<tab], as: UTF8.self).trimmingCharacters(in: .whitespaces) {
+        case "Sleep", "MaintenanceSleep": return .sleep
+        // "Start" follows a restart: a Mac that stops in its sleep writes no "Wake".
+        case "Wake", "Start":             return .awake
+        case "Notification":              return findASCII("Display is turned on", in: bytes) == nil ? nil : .awake
+        default:                          return nil
+        }
+    }
+
+    private static func power(_ bytes: ArraySlice<UInt8>) -> Power? {
         guard let usingIdx = findASCII("Using ", in: bytes) else { return nil }
-
-        let base = bytes.startIndex
-        guard let epoch = parseTimestamp(bytes, at: base), window.contains(epoch) else { return nil }
-
-        // Event type is the first whitespace-delimited token after the 25-byte timestamp.
-        var p = base + 25
         let end = bytes.endIndex
-        while p < end, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
-        let typeStart = p
-        while p < end, bytes[p] != 0x20 && bytes[p] != 0x09 { p += 1 }
-        guard p > typeStart else { return nil }
 
         // Power source immediately follows "Using ": "AC", "Batt", or "BATT".
         let srcStart = usingIdx + 6
@@ -155,9 +176,7 @@ enum PmsetLogParser {
         }
         guard digits > 0, pct <= 100 else { return nil }
 
-        let type = String(decoding: bytes[typeStart..<p], as: UTF8.self)
-        return RawEvent(date: Date(timeIntervalSince1970: epoch), type: type,
-                        percentage: Double(pct), charging: isAC)
+        return Power(percentage: Double(pct), charging: isAC)
     }
 
     // Parses "YYYY-MM-DD HH:MM:SS ±HHMM" into Unix epoch seconds via timegm.
@@ -220,11 +239,12 @@ enum PmsetLogParser {
     private static func samples(from raw: [RawEvent]) -> [BatterySample] {
         var buckets: [Int: (total: Double, count: Int, charging: Int)] = [:]
         for e in raw {
+            guard let power = e.power else { continue }
             let slot = slot(e.date)
             var b = buckets[slot] ?? (0, 0, 0)
-            b.total += e.percentage
+            b.total += power.percentage
             b.count += 1
-            b.charging += e.charging ? 1 : 0
+            b.charging += power.charging ? 1 : 0
             buckets[slot] = b
         }
         return buckets
@@ -237,30 +257,26 @@ enum PmsetLogParser {
             }
     }
 
-    // GOTCHA: DarkWake fires every ~15-30 min during sleep (keepalive/BT/push) and
-    // does NOT end a sleep period — only an explicit "Wake" does. Treating
-    // DarkWake as Wake collapses 90%+ of overnight sleep coverage.
-    private static func sleepIntervals(from raw: [RawEvent]) -> [SleepInterval] {
-        let sorted = raw.sorted { $0.date < $1.date }
+    // Cut to the window. In the order of the log, not of the dates: the clock can change.
+    private static func sleepIntervals(from raw: [RawEvent], in window: ClosedRange<TimeInterval>) -> [SleepInterval] {
+        let windowStart = Date(timeIntervalSince1970: window.lowerBound)
         var intervals: [SleepInterval] = []
-        var sleepStart: Date? = nil
-        for e in sorted {
-            switch e.type {
-            case "Sleep", "MaintenanceSleep":
-                if sleepStart == nil { sleepStart = e.date }
-            case "Wake":
-                if let start = sleepStart, e.date > start {
-                    intervals.append(SleepInterval(start: start, end: e.date))
-                }
-                sleepStart = nil
-            default:
-                break    // DarkWake, Assertions, Notification, etc.
+        var sleepStart: Date?
+        func wake(at end: Date) {
+            defer { sleepStart = nil }
+            guard let sleepStart else { return }
+            let start = max(sleepStart, windowStart)
+            if end > start { intervals.append(SleepInterval(start: start, end: end)) }
+        }
+        for e in raw {
+            switch e.change {
+            case .sleep: if sleepStart == nil { sleepStart = e.date }
+            case .awake: wake(at: e.date)
+            case nil:    break
             }
         }
-        // Unclosed tail = we just woke; close at now so the latest sleep renders.
-        if let start = sleepStart {
-            intervals.append(SleepInterval(start: start, end: Date()))
-        }
+        // The Mac is awake now, but the log does not have the wake yet.
+        wake(at: Date(timeIntervalSince1970: window.upperBound))
         return intervals
     }
 }

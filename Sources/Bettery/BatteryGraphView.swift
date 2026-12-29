@@ -36,6 +36,9 @@ struct BatteryChart: Equatable {
     private static let maxTimePerPercent: TimeInterval = 45 * 60
     // A gap this short is too narrow to see.
     private static let maxHiddenGap: TimeInterval = 15 * 60
+    // The log gives mean levels, and those of a held battery go up and down by less than 1.
+    // Not exactly 1, because of rounding errors.
+    private static let minRise = 0.99
 
     let start: Date
     let bars: [Bar]
@@ -45,7 +48,7 @@ struct BatteryChart: Equatable {
     init(samples: [BatterySample], sleep: [SleepInterval], end: Date) {
         start = end.addingTimeInterval(-Self.duration)
         bars = Self.bars(samples: samples, sleep: sleep, start: start)
-        charging = Self.chargingIntervals(samples: samples, start: start)
+        charging = Self.chargingIntervals(samples: samples, start: start, end: end)
         hourMarks = Self.hourMarks(start: start)
     }
 
@@ -83,26 +86,29 @@ struct BatteryChart: Equatable {
             slots[i].low = slots[i].low || sample.percentage <= lowLevel
         }
 
+        func isAsleep(_ slot: Int) -> Bool {
+            let from = start.addingTimeInterval(Double(slot) * slotLength), to = from.addingTimeInterval(slotLength)
+            let time = sleep.reduce(0) { $0 + max(0, min($1.end, to).timeIntervalSince(max($1.start, from))) }
+            return time * 2 > slotLength
+        }
+        func kind(low: Bool, asleep: Bool, saver: Bool) -> BarKind {
+            low ? .low : asleep ? .sleep : saver ? .saver : .normal
+        }
+
         var bars: [Bar] = []
         for (i, slot) in slots.enumerated() where slot.time > 0 {
             // The small addition keeps 28.999999999999996 from becoming 28.
             let level = min(slot.sum / slot.time + 1e-6, 100).rounded(.down)
             if let previous = bars.last, (2...maxFilledSlots + 1).contains(i - previous.slot) {
                 let step = (level - previous.level) / Double(i - previous.slot)
-                let low = slot.low && previous.kind == .low
                 for missing in previous.slot + 1 ..< i {
-                    bars.append(Bar(slot: missing,
-                                    level: (previous.level + step * Double(missing - previous.slot)).rounded(.down),
-                                    kind: low ? .low : .sleep))
+                    let level = (previous.level + step * Double(missing - previous.slot)).rounded(.down)
+                    bars.append(Bar(slot: missing, level: level,
+                                    kind: kind(low: level <= lowLevel, asleep: isAsleep(missing), saver: false)))
                 }
             }
-            let middle = start.addingTimeInterval((Double(i) + 0.5) * slotLength)
-            let kind: BarKind
-            if slot.low { kind = .low }
-            else if sleep.contains(where: { $0.start <= middle && middle < $0.end }) { kind = .sleep }
-            else if slot.saverTime * 2 > slot.time { kind = .saver }
-            else { kind = .normal }
-            bars.append(Bar(slot: i, level: level, kind: kind))
+            bars.append(Bar(slot: i, level: level,
+                            kind: kind(low: slot.low, asleep: isAsleep(i), saver: slot.saverTime * 2 > slot.time)))
         }
         return bars
     }
@@ -110,10 +116,11 @@ struct BatteryChart: Equatable {
     // Apple marks the time the battery takes charge. A sample only says that the power
     // adapter is connected, so charging stops at the last rise of the level: a full
     // battery, or one held at a charge limit, gets no mark.
-    private static func chargingIntervals(samples: [BatterySample], start: Date) -> [DateInterval] {
+    private static func chargingIntervals(samples: [BatterySample], start: Date, end: Date) -> [DateInterval] {
         var intervals: [DateInterval] = []
         var begin: Date?
         var lastRise = start
+        var level = 0.0     // the next rise counts from here
         func close() {
             defer { begin = nil }
             guard let begin, lastRise > begin else { return }
@@ -125,22 +132,28 @@ struct BatteryChart: Equatable {
         }
 
         var previous: BatterySample?
-        for sample in samples where sample.timestamp >= start {
+        for sample in samples where start <= sample.timestamp && sample.timestamp <= end {
             defer { previous = sample }
             guard sample.state == .charging else {
                 close()
                 continue
             }
-            if let previous, previous.state == .charging {
-                if sample.percentage > previous.percentage {
-                    if begin == nil { begin = previous.timestamp }
-                    lastRise = sample.timestamp
-                } else if sample.timestamp.timeIntervalSince(lastRise) > maxTimePerPercent {
-                    close()
-                }
-            } else {
+            // After a gap without samples nobody knows when the battery took charge.
+            guard let previous, previous.state == .charging,
+                  sample.timestamp.timeIntervalSince(previous.timestamp) <= maxTimePerPercent else {
+                close()
                 begin = sample.timestamp
                 lastRise = sample.timestamp
+                level = sample.percentage
+                continue
+            }
+            if sample.percentage >= level + minRise {
+                if begin == nil { begin = previous.timestamp }
+                lastRise = sample.timestamp
+                level = sample.percentage
+            } else {
+                level = min(level, sample.percentage)
+                if sample.timestamp.timeIntervalSince(lastRise) > maxTimePerPercent { close() }
             }
             if sample.percentage >= 100 { close() }
         }
@@ -148,8 +161,7 @@ struct BatteryChart: Equatable {
         return intervals
     }
 
-    private static func hourMarks(start: Date) -> [HourMark] {
-        let locale = Locale.autoupdatingCurrent
+    static func hourMarks(start: Date, locale: Locale = .autoupdatingCurrent) -> [HourMark] {
         let uses24Hours = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: locale)?
             .contains(where: { "Hk".contains($0) }) ?? true
         let short = DateFormatter()
@@ -157,7 +169,8 @@ struct BatteryChart: Equatable {
         short.dateFormat = uses24Hours ? "HH" : "h"
         let long = DateFormatter()
         long.locale = locale
-        long.setLocalizedDateFormatFromTemplate("ja")
+        // With 24 hours, "00" and "12" need no more text.
+        if uses24Hours { long.dateFormat = "HH" } else { long.setLocalizedDateFormatFromTemplate("ja") }
         // Apple writes "12 A" and "12 P" in English.
         if locale.identifier.hasPrefix("en") {
             long.amSymbol = "A"

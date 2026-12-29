@@ -33,6 +33,58 @@ final class BatteryChartTests: XCTestCase {
         XCTAssertEqual(chart(Array(samples.prefix(30))).charging, chart(samples).charging)
     }
 
+    func testNoBandAcrossAGapWithoutSamples() {
+        let gap = charging(0..<10, from: 40, minutesPerPercent: 1) + charging(300..<310, from: 80, minutesPerPercent: 1)
+        XCTAssertEqual(chart(gap).charging, [DateInterval(start: start, end: start + 9 * minute),
+                                             DateInterval(start: start + 300 * minute, end: start + 309 * minute)])
+        XCTAssertEqual(chart([sample(0, 40), sample(300 * minute, 80)]).charging, [])
+    }
+
+    func testMeanLevelsOfAHeldBatteryGiveNoBand() {
+        let held = (0..<30).map { sample(Double($0) * 10 * minute, $0 % 2 == 0 ? 79.5 : 80) }
+        XCTAssertEqual(chart(held).charging, [])
+        // But a rise after that counts.
+        let rise = held + [sample(300 * minute, 80.5), sample(310 * minute, 82)]
+        XCTAssertEqual(chart(rise).charging, [DateInterval(start: start + 290 * minute, end: start + 310 * minute)])
+    }
+
+    func testNoBandAfterTheEndOfTheChart() {
+        let end = Int(BatteryChart.duration / minute)
+        let intervals = chart(charging(end - 10..<end + 60, from: 20, minutesPerPercent: 1)).charging
+        XCTAssertEqual(intervals.map(\.end), [start + BatteryChart.duration])
+    }
+
+    func testSleepNeedsMoreThanHalfOfTheBar() {
+        func kind(_ sleep: [ClosedRange<Double>]) -> BatteryChart.BarKind {
+            chart([sample(0, 50, .saverOff)], sleep: sleep.map {
+                SleepInterval(start: start + $0.lowerBound * minute, end: start + $0.upperBound * minute)
+            }).bars[0].kind
+        }
+        XCTAssertEqual(kind([10...20]), .normal, "only the middle")
+        XCTAssertEqual(kind([0...15]), .normal)
+        XCTAssertEqual(kind([-60...16]), .sleep)
+        XCTAssertEqual(kind([0...8, 20...60]), .sleep)
+    }
+
+    func testFilledBars() {
+        let slot = BatteryChart.slotLength
+        let sleep = SleepInterval(start: start + 2 * slot, end: start + 3 * slot)
+        let bars = chart([sample(0, 14, .saverOff), sample(5 * slot, 4, .saverOff)], sleep: [sleep]).bars
+        XCTAssertEqual(bars.map(\.level), [14, 12, 10, 8, 6, 4])
+        XCTAssertEqual(bars.map(\.kind), [.normal, .normal, .low, .low, .low, .low])
+        let high = chart([sample(0, 60, .saverOff), sample(4 * slot, 56, .saverOff)], sleep: [sleep]).bars
+        XCTAssertEqual(high.map(\.kind), [.normal, .normal, .sleep, .normal, .normal])
+    }
+
+    func testHourLabels() {
+        func labels(_ locale: String) -> Set<String> {
+            Set(BatteryChart.hourMarks(start: start, locale: Locale(identifier: locale)).map(\.label))
+        }
+        for locale in ["de_DE", "fr_FR", "ja_JP", "en_GB"] { XCTAssertEqual(labels(locale), ["00", "06", "12", "18"], locale) }
+        // The space can be a narrow one.
+        XCTAssertEqual(Set(labels("en_US").map { $0.filter { !$0.isWhitespace } }), ["12A", "6", "12P"])
+    }
+
     func testOnlyAShortGapIsHidden() {
         func intervals(gap: Int) -> Int {
             let unplugged = [sample(10 * minute, 59, .saverOff)]
@@ -46,7 +98,7 @@ final class BatteryChartTests: XCTestCase {
     func testBarKinds() {
         let slot = BatteryChart.slotLength
         let sleep = SleepInterval(start: start + 2 * slot, end: start + 3 * slot)
-        // The first bar has more samples without Low-Power Mode, but more time with it.
+        // The first bar has more samples without Low Power Mode, but more time with it.
         let bars = chart([sample(0, 11, .saverOff), sample(1, 11, .saverOff), sample(2, 11, .saverOff), sample(3, 11, .saverOn),
                           sample(slot, 10, .saverOn), sample(slot + 70, 90, .saverOn),
                           sample(2 * slot, 60, .saverOn),

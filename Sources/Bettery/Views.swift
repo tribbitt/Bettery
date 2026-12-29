@@ -12,7 +12,9 @@ struct MainMenuView: View {
     var onQuit: () -> Void
     var onToggle: (Bool) -> Void
     var onSetUp: () -> Void = {}
-    var onOpenSettings: () -> Void = {}
+    // System Settings or Activity Monitor can already be in front, and then no change of the
+    // active app closes the menu.
+    var closeMenu: () -> Void = {}
 
     @State private var showOptions = false
 
@@ -37,10 +39,13 @@ struct MainMenuView: View {
             MenuDivider()
 
             DisclosureGroup("Options", isExpanded: $showOptions) {
-                ScrollView { OptionsView(settings: settings, appState: state) }
+                ScrollView { OptionsView(settings: settings, appState: state, closeMenu: closeMenu) }
                 MenuDivider()
             }
-            Button("Battery Settings…", action: onOpenSettings)
+            Button("Battery Settings…") {
+                closeMenu()
+                openSettings("com.apple.Battery-Settings.extension")
+            }
             Button("Quit Bettery", action: onQuit)
         }
         .font(settings.font(.body))
@@ -96,6 +101,7 @@ struct MainMenuView: View {
                 Button("Quit") { quitOrReveal(app) }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(app.hasQuit)
                     .accessibilityLabel("Quit \(app.name)")
             }
             .menuRow()
@@ -105,10 +111,16 @@ struct MainMenuView: View {
     // Asks the app to quit, as its own Quit command does. If that fails, Activity Monitor
     // can force it (there is no public API to select a process there).
     private func quitOrReveal(_ app: EnergyApp) {
-        if app.runningApp.terminate() { return }
+        if app.runningApp.isTerminated || app.runningApp.terminate() { return }
+        closeMenu()
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"),
                                            configuration: NSWorkspace.OpenConfiguration())
     }
+}
+
+private func openSettings(_ pane: String) {
+    guard let url = URL(string: "x-apple.systempreferences:\(pane)") else { return }
+    NSWorkspace.shared.open(url)
 }
 
 // MARK: - Options
@@ -116,6 +128,7 @@ struct MainMenuView: View {
 struct OptionsView: View {
     @ObservedObject var settings: Settings
     @ObservedObject var appState: AppState
+    var closeMenu: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showThresholds = false
@@ -139,7 +152,10 @@ struct OptionsView: View {
             logger.error("cannot turn \(on ? "on" : "off", privacy: .public) Launch at Login: \(error.localizedDescription, privacy: .public)")
         }
         // The user turned it off in System Settings, so only they can turn it on again.
-        if on, SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        if on, SMAppService.mainApp.status == .requiresApproval {
+            closeMenu()
+            SMAppService.openSystemSettingsLoginItems()
+        }
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 
@@ -171,8 +187,8 @@ struct OptionsView: View {
 
     // No public link to the page of one app; this opens the list.
     private func openNotificationSettings() {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") else { return }
-        NSWorkspace.shared.open(url)
+        closeMenu()
+        openSettings("com.apple.Notifications-Settings.extension")
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -375,10 +391,10 @@ final class ActivatingColorWell: NSColorWell {
     // Not mouseDown, which the keyboard and VoiceOver do not call.
     override func activate(_ exclusive: Bool) {
         // The menu opens without activating the app, and by default the color panel
-        // stays hidden until its app is active.
+        // stays hidden until its app is active, and on the Space where it opened first.
         NSColorPanel.shared.hidesOnDeactivate = false
         NSColorPanel.shared.level = .popUpMenu
-        NSColorPanel.shared.collectionBehavior.insert(.fullScreenAuxiliary)
+        NSColorPanel.shared.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         onActivate?()
         super.activate(exclusive)
     }
@@ -428,6 +444,9 @@ struct ColorPanelAccessory: View {
             .disabled(reduceMotion)
             .help(reduceMotion ? "Off while Reduce Motion is on in System Settings" : "")
             .padding(.vertical, 6)
+            // The color panel has this much space and cuts off a wider view. A long name wraps.
+            .frame(width: 226)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

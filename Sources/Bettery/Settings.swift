@@ -43,6 +43,7 @@ final class Settings: ObservableObject {
         static let fillSaverParty      = "fillSaverParty"
         static let fillLowBatteryParty = "fillLowBatteryParty"
         static let warningBlink        = "warningBlinkEnabled"
+        static let hasNewGraphColors   = "hasNewGraphColors"
     }
 
     // MARK: - Defaults
@@ -196,6 +197,7 @@ final class Settings: ObservableObject {
             Keys.smileySaverAsset:       Self.defaultSmileyAsset,
             Keys.smileyLowBatteryAsset:  Self.defaultLowBatterySmileyAsset,
         ])
+        Self.replaceFormerGraphColors(in: defaults)
         self.saverOnAtCPU         = defaults.double(forKey: Keys.cpuOn)
         self.saverOnAtGPU         = defaults.double(forKey: Keys.gpuOn)
         self.saverOffAtCPU        = defaults.double(forKey: Keys.cpuOff)
@@ -203,10 +205,10 @@ final class Settings: ObservableObject {
         self.saverOnAtBatt        = defaults.double(forKey: Keys.battOn)
         self.saverOnWhileCharging = defaults.bool(forKey: Keys.saverWhileCharging)
         self.fontFamily           = defaults.string(forKey: Keys.fontFamily) ?? Self.defaultFontFamily
-        self.graphStandardColor   = Self.decodeGraphColor(defaults.data(forKey: Keys.graphStandard), formerDefault: (1, 1, 1), fallback: Self.defaultStandardColor)
-        self.graphSleepColor      = Self.decodeGraphColor(defaults.data(forKey: Keys.graphSleep),    formerDefault: (0.45, 0.45, 0.45), fallback: Self.defaultSleepColor)
-        self.graphSaverColor      = Self.decodeGraphColor(defaults.data(forKey: Keys.graphSaver),    formerDefault: (0.92, 0.74, 0.10), fallback: Self.defaultSaverColor)
-        self.graphChargingColor   = Self.decodeGraphColor(defaults.data(forKey: Keys.graphCharging), formerDefault: (0.10, 0.80, 0.20), fallback: Self.defaultChargingColor)
+        self.graphStandardColor   = Self.decode(defaults.data(forKey: Keys.graphStandard), fallback: Self.defaultStandardColor)
+        self.graphSleepColor      = Self.decode(defaults.data(forKey: Keys.graphSleep), fallback: Self.defaultSleepColor)
+        self.graphSaverColor      = Self.decode(defaults.data(forKey: Keys.graphSaver), fallback: Self.defaultSaverColor)
+        self.graphChargingColor   = Self.decode(defaults.data(forKey: Keys.graphCharging), fallback: Self.defaultChargingColor)
         self.fillChargingColor    = Self.decode(defaults.data(forKey: Keys.fillCharging),  fallback: Self.defaultFillCharging)
         self.fillStandardColor    = Self.decode(defaults.data(forKey: Keys.fillStandard),  fallback: Self.defaultFillStandard)
         self.fillSaverColor       = Self.decode(defaults.data(forKey: Keys.fillSaver),     fallback: Self.defaultFillSaver)
@@ -295,7 +297,7 @@ final class Settings: ObservableObject {
     // MARK: - Color persistence
     // Round-trip via NSColor + NSKeyedArchiver (preserves NSColorPanel color space).
 
-    private static func encode(_ color: Color) -> Data {
+    static func encode(_ color: Color) -> Data {
         let ns = NSColor(color)
         return (try? NSKeyedArchiver.archivedData(withRootObject: ns, requiringSecureCoding: true)) ?? Data()
     }
@@ -307,17 +309,25 @@ final class Settings: ObservableObject {
         return Color(nsColor: ns)
     }
 
-    // "Restore Default Colors" saves the defaults like custom colors. A saved color equal to
-    // the default of an earlier version was not chosen by the user, so it follows the new one.
-    private static func decodeGraphColor(_ data: Data?, formerDefault: (CGFloat, CGFloat, CGFloat), fallback: Color) -> Color {
-        let color = decode(data, fallback: fallback)
-        guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return color }
-        let (red, green, blue) = formerDefault
-        let isFormer = abs(rgb.redComponent - red) < 0.002
-            && abs(rgb.greenComponent - green) < 0.002
-            && abs(rgb.blueComponent - blue) < 0.002
-            && rgb.alphaComponent == 1
-        return isFormer ? fallback : color
+    // "Restore Default Colors" saves the defaults like custom colors. So in an earlier version
+    // a saved color equal to its default was not chosen by the user, and it is removed once.
+    // After that, the user can choose any color.
+    static func replaceFormerGraphColors(in defaults: UserDefaults) {
+        guard !defaults.bool(forKey: Keys.hasNewGraphColors) else { return }
+        defaults.set(true, forKey: Keys.hasNewGraphColors)
+        let former: [(key: String, red: CGFloat, green: CGFloat, blue: CGFloat)] = [
+            (Keys.graphStandard, 1, 1, 1),
+            (Keys.graphSleep, 0.45, 0.45, 0.45),
+            (Keys.graphSaver, 0.92, 0.74, 0.10),
+            (Keys.graphCharging, 0.10, 0.80, 0.20),
+        ]
+        for (key, red, green, blue) in former {
+            guard let data = defaults.data(forKey: key),
+                  let rgb = NSColor(decode(data, fallback: .clear)).usingColorSpace(.sRGB),
+                  abs(rgb.redComponent - red) < 0.002, abs(rgb.greenComponent - green) < 0.002,
+                  abs(rgb.blueComponent - blue) < 0.002, rgb.alphaComponent == 1 else { continue }
+            defaults.removeObject(forKey: key)
+        }
     }
 }
 

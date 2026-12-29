@@ -29,10 +29,13 @@ let w = cg.width, h = cg.height
 let bpp = 4, bpr = w * bpp
 var pixels = [UInt8](repeating: 0, count: w * h * bpp)
 let cs = CGColorSpaceCreateDeviceRGB()
-guard let scan = CGContext(data: &pixels, width: w, height: h,
-                           bitsPerComponent: 8, bytesPerRow: bpr, space: cs,
-                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
-scan.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+// The context keeps the pointer, which is valid only in the closure.
+pixels.withUnsafeMutableBytes {
+    guard let scan = CGContext(data: $0.baseAddress, width: w, height: h,
+                               bitsPerComponent: 8, bytesPerRow: bpr, space: cs,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { exit(1) }
+    scan.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+}
 
 var minX = w, minY = h, maxX = -1, maxY = -1
 for y in 0..<h {

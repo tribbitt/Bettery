@@ -20,9 +20,9 @@ final class TopAnchoredPanel: NSPanel {
 
     // The left edges of the menu and the status item line up, as in Apple's menus. If the
     // menu does not fit on the screen, the right edges do.
-    static func leftEdge(below item: NSRect, width: CGFloat, screen: NSRect) -> CGFloat {
-        let x = item.minX + width <= screen.maxX ? item.minX : item.maxX - width
-        return max(min(x, screen.maxX - width), screen.minX)
+    static func leftEdge(below item: NSRect, width: CGFloat, visibleFrame: NSRect) -> CGFloat {
+        let x = item.minX + width <= visibleFrame.maxX ? item.minX : item.maxX - width
+        return max(min(x, visibleFrame.maxX - width), visibleFrame.minX)
     }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
@@ -53,8 +53,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     // nil until the user first opens the menu — see ensurePanel().
     private var panel: TopAnchoredPanel?
-    private var eventMonitor: Any?
-    private var switchObserver: AnyCancellable?
+    // These exist only while the menu is open.
+    private var eventMonitors: [Any] = []
+    private var panelObservers: [AnyCancellable] = []
     // The app that had the focus when the panel opened.
     private var userApp: NSRunningApplication?
     // Set while closePanel ends the macOS 27 session itself; the value is its `returningFocus`.
@@ -84,6 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appearanceObserver: NSKeyValueObservation?
     // no Party Mode chroma cycling when the screen is off cus no point
     private var screenAsleep = false
+    // False while another user of this Mac has the screen (fast user switching).
+    private var isSessionActive = AppDelegate.isOnConsole(CGSessionCopyCurrentDictionary() as? [String: Any])
+    private var isOnScreen: Bool { !screenAsleep && isSessionActive }
 
     // Cached last sample so the icon can be rebuilt off-tick when a Settings
     // color/asset change arrives, without waiting for the next 5-sec tick.
@@ -170,8 +174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             // Re-arm fluctuation notifier for this wake cycle.
             self?.hasNotifiedFluctuation = false
-            // Immediate tick — don't wait up to 5s for the timer.
-            self?.tick()
+            // Not tick(): the timer is late and ticks now too, and the two readings would
+            // count as 10 seconds. The load of the wake itself does not count either.
+            self?.monitor.resetCPU()
+            self?.powerDidChange()
             // OS notification permission may have changed during sleep.
             self?.refreshNotificationAuthStatus()
             // The log now has the sleep that just ended.
@@ -196,6 +202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.screenAsleep = false
             self.syncPartyTimer()
         }
+        for (name, isActive) in [(NSWorkspace.sessionDidResignActiveNotification, false),
+                                 (NSWorkspace.sessionDidBecomeActiveNotification, true)] {
+            nc.publisher(for: name)
+                .sink { [weak self] _ in self?.sessionDidChange(isActive: isActive) }
+                .store(in: &cancellables)
+        }
         // Icons are baked bitmaps, so a change in the attached screens' backing
         // scale means the cached ones are the wrong resolution. Drop and rebake.
         screenParamsObserver = NotificationCenter.default.addObserver(
@@ -211,6 +223,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.partyAnimationKey = nil
             self.partyIconLayer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
             self.refreshIcon()
+        }
+    }
+
+    static func isOnConsole(_ session: [String: Any]?) -> Bool {
+        (session?[kCGSessionOnConsoleKey] as? NSNumber)?.boolValue ?? true
+    }
+
+    // Another user can have Bettery open too. Only the copy of the user at the screen
+    // switches Low Power Mode, and decides again after coming back.
+    private func sessionDidChange(isActive: Bool) {
+        isSessionActive = isActive
+        if isActive {
+            restartPolicy()
+            showPower(readPower())
+        } else {
+            closePanel()
+            cancelBlinkIfActive()
+            refreshIcon()
         }
     }
 
@@ -331,13 +361,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         .store(in: &cancellables)
 
-        // Automatic mode starts the decision again when the user turns it on.
         settings.$autoBoost.dropFirst()
             .filter { $0 }
-            .sink { [weak self] _ in
-                self?.monitor.resetCPU()
-                self?.policy = SaverPolicy()
-            }
+            .sink { [weak self] _ in self?.restartPolicy() }
             .store(in: &cancellables)
 
         // Re-check macOS notification permission when the user toggles the
@@ -383,7 +409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 if let slot = slot {
                     let hosting = NSHostingView(rootView: ColorPanelAccessory(settings: self.settings, slot: slot))
-                    hosting.frame = NSRect(x: 0, y: 0, width: 260, height: 36)
+                    hosting.frame.size = hosting.fittingSize
                     NSColorPanel.shared.accessoryView = hosting
                 } else if NSColorPanel.sharedColorPanelExists {
                     NSColorPanel.shared.accessoryView = nil
@@ -446,7 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // is in progress the blink owns the icon — refreshIcon no-ops.
     private func refreshIcon() {
         if blinkTimer != nil { return }
-        if currentStateIsParty && !screenAsleep {
+        if currentStateIsParty && isOnScreen {
             lastIconKey = nil       // the animation owns button.image from here
             ensurePartyAnimation()
         } else {
@@ -500,12 +526,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Charging wins, then low-battery (urgency), then saver/standard.
     func fillSlot(percentage: Double, state: BatteryState) -> FillSlot {
         if state == .charging { return .charging }
-        if percentage < settings.saverOnAtBatt { return .lowBattery }
+        if percentage <= settings.saverOnAtBatt { return .lowBattery }
         return state == .saverOn ? .saver : .standard
     }
 
     func isPartyState(percentage: Double, state: BatteryState) -> Bool {
         !reducesMotion && settings.isParty(for: fillSlot(percentage: percentage, state: state))
+            && Self.partyHasSurface(fill: settings.enableFill, smiley: settings.enableSmiley, darkIcon: settings.darkIcon)
+    }
+
+    // Party Mode colors the fill or, without it, the smiley, which Dark Icon keeps black.
+    static func partyHasSurface(fill: Bool, smiley: Bool, darkIcon: Bool) -> Bool {
+        fill || smiley && !darkIcon
     }
 
     private var reducesMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -518,7 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // during blinks; the blink's tail calls refreshIcon to re-enter party.
     private func syncPartyTimer() {
         if blinkTimer != nil { return }
-        if currentStateIsParty && !screenAsleep {
+        if currentStateIsParty && isOnScreen {
             lastIconKey = nil
             ensurePartyAnimation()
         } else {
@@ -553,11 +585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.manualToggle(on)
             },
             onSetUp: { [weak self] in self?.setUpSilentSwitching() },
-            onOpenSettings: { [weak self] in
-                self?.closePanel()
-                guard let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") else { return }
-                NSWorkspace.shared.open(url)
-            }
+            closeMenu: { [weak self] in self?.closePanel() }
         )
         // .preferredContentSize lets the panel auto-resize as the SwiftUI tree changes.
         let hc = NSHostingController(rootView: root)
@@ -589,9 +617,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setUpSilentSwitching() {
         guard !appState.isSettingUp else { return }
         appState.isSettingUp = true
-        runChange({ $0.installSudoersRule() }) { [appState] _ in
-            appState.isSettingUp = false
-            appState.canSwitchSilently = BatteryManager.sudoersInstalled()
+        runChange({ $0.installSudoersRule() }) { [weak self] ok in
+            guard let self else { return }
+            self.appState.isSettingUp = false
+            self.appState.canSwitchSilently = BatteryManager.sudoersInstalled()
+            // A change that failed without the rule counts as done until then.
+            if ok { self.restartPolicy() }
         }
     }
 
@@ -620,15 +651,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // The menu hangs below the status item, on the screen that shows it.
         let item = buttonWindow.frame
-        let screen = buttonWindow.screen ?? NSScreen.main
+        let screen = buttonWindow.screen ?? NSScreen.screens.first { $0.frame.intersects(item) } ?? NSScreen.main
         let top = item.minY - MenuMetrics.gap
         panel.topY = top
-        if let screen { appState.maxMenuHeight = top - screen.visibleFrame.minY - MenuMetrics.gap }
+        if let screen { appState.maxMenuHeight = max(0, top - screen.visibleFrame.minY - MenuMetrics.gap) }
 
         // Force initial layout so preferredContentSize is populated.
         panel.contentViewController?.view.layoutSubtreeIfNeeded()
         let size = panel.contentViewController?.preferredContentSize ?? CGSize(width: MenuMetrics.width, height: 320)
-        let left = TopAnchoredPanel.leftEdge(below: item, width: size.width, screen: screen?.frame ?? item)
+        let left = TopAnchoredPanel.leftEdge(below: item, width: size.width, visibleFrame: screen?.visibleFrame ?? item)
         panel.setFrame(NSRect(x: left, y: 0, width: size.width, height: size.height), display: true)
         panel.animationBehavior = .none
         // Do not activate the app: that takes the focus from the user's window and does not
@@ -641,19 +672,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Drop any stale monitors before installing fresh ones.
         removePanelMonitors()
 
+        // Escape goes to the key window. In the color panel it must close the menu too.
+        let escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53, event.window is NSColorPanel else { return event }
+            self?.closePanel(returningFocus: true)
+            return nil
+        }
+        // The color panel makes this app active, and then a click on the empty menu bar comes
+        // here. The menu, the color panel and what opens above them are at the pop-up level.
+        let ownClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            if let self, (event.window?.level ?? .normal) < .popUpMenu, !self.pointerIsOnStatusItem {
+                self.closePanel()
+            }
+            return event
+        }
+
         // Global monitor fires on clicks in other apps (and can fire for status-bar
         // clicks when inactive). Ignore clicks on our status item: they close the menu
         // in another way, and closing it here too would open it again.
-        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        let clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, !self.pointerIsOnStatusItem else { return }
             self.closePanel()
         }
+        eventMonitors = [escapeMonitor, ownClickMonitor, clickMonitor].compactMap { $0 }
         let center = NSWorkspace.shared.notificationCenter
-        switchObserver = center.publisher(for: NSWorkspace.didActivateApplicationNotification)
-            // The color panel activates this app.
-            .filter { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication != .current }
-            .merge(with: center.publisher(for: NSWorkspace.activeSpaceDidChangeNotification))
-            .sink { [weak self] _ in self?.closePanel() }
+        panelObservers = [
+            center.publisher(for: NSWorkspace.didActivateApplicationNotification)
+                // The color panel activates this app.
+                .filter { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication != .current }
+                .merge(with: center.publisher(for: NSWorkspace.activeSpaceDidChangeNotification))
+                .sink { [weak self] _ in self?.closePanel() },
+            center.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+                .sink { [weak self] _ in self?.markQuitApps() },
+        ]
     }
 
     private var pointerIsOnStatusItem: Bool {
@@ -671,13 +722,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // the panel is closed.
     private func refreshPanelState(_ reading: PowerReading? = nil) {
         let power = reading ?? readPower()
-        appState.saverOn = power.saverOn
-        appState.percentage = Int(power.percentage.rounded())
-        appState.powerSource = power.sourceName
-        appState.chargeStatus = power.chargeStatus
-        appState.canSwitchSilently = BatteryManager.sudoersInstalled()
-        if appState.significantApps.contains(where: \.runningApp.isTerminated) {
-            appState.significantApps.removeAll(where: \.runningApp.isTerminated)
+        update(\.saverOn, power.saverOn)
+        update(\.percentage, Int(power.percentage.rounded()))
+        update(\.powerSource, power.sourceName)
+        update(\.chargeStatus, power.chargeStatus)
+        update(\.canSwitchSilently, BatteryManager.sudoersInstalled())
+        markQuitApps()
+    }
+
+    // Every write to a @Published value redraws the menu, also one that changes nothing.
+    private func update<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<AppState, Value>, _ value: Value) {
+        if appState[keyPath: keyPath] != value { appState[keyPath: keyPath] = value }
+    }
+
+    // The rows stay, so that no other app moves under the pointer.
+    private func markQuitApps() {
+        for (i, app) in appState.significantApps.enumerated() where !app.hasQuit && app.runningApp.isTerminated {
+            appState.significantApps[i].hasQuit = true
         }
     }
 
@@ -707,11 +768,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func removePanelMonitors() {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
-        switchObserver = nil
+        eventMonitors.forEach(NSEvent.removeMonitor)
+        eventMonitors = []
+        panelObservers = []
     }
 
     // MARK: - Sampling loop
@@ -793,11 +852,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastBatteryState = power.state
 
         // Warning blink on the transition INTO low-battery. Skipped (along
-        // with prevFillSlot updates) while display is asleep, so the post-wake
+        // with prevFillSlot updates) while nobody can see it, so the post-wake
         // tick can still see the transition and blink for the now-visible user.
         // First tick (prevFillSlot == nil) is also exempt.
         let newSlot = fillSlot(percentage: power.percentage, state: power.state)
-        if !screenAsleep {
+        if newSlot != .lowBattery { cancelBlinkIfActive() }
+        if isOnScreen {
             if settings.warningBlinkEnabled,
                let prev = prevFillSlot, prev != .lowBattery, newSlot == .lowBattery {
                 triggerLowBatteryBlink()
@@ -813,7 +873,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The policy gives each change once, so do not ask while none can start.
         guard !isApplyingChange else { return }
         let reading = SaverPolicy.Reading(cpu: cpu, gpu: gpu, battery: power.percentage,
-                                          onAdapter: power.charging, saverOn: power.saverOn)
+                                          onAdapter: power.charging, saverOn: power.saverOn,
+                                          isSessionActive: isSessionActive)
         let thresholds = SaverPolicy.Thresholds(saverOnAtCPU: settings.saverOnAtCPU,
                                                 saverOffAtCPU: settings.saverOffAtCPU,
                                                 saverOnAtGPU: settings.saverOnAtGPU,
@@ -821,6 +882,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                 saverOnAtBatt: settings.saverOnAtBatt,
                                                 saverOnWhileCharging: settings.saverOnWhileCharging)
         if let saverOn = policy.decide(reading, thresholds) { applySaver(saverOn, source: .auto) }
+    }
+
+    private func restartPolicy() {
+        monitor.resetCPU()
+        policy = SaverPolicy()
     }
 
     // Distinguishes manual flips (skip notifications + fluctuation tracking).
@@ -842,7 +908,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.showPower(power)
             self.history.append(percentage: power.percentage, state: power.state)
             if source == .auto {
-                if self.settings.notificationsEnabled { Notifier.shared.notifyToggle(saverOn: on) }
+                if self.settings.notificationsEnabled, self.isSessionActive { Notifier.shared.notifyToggle(saverOn: on) }
                 self.recordAutoToggle()
             }
         }
@@ -865,7 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshNotificationAuthStatus() {
         Notifier.shared.checkAuthorizationStatus { [weak self] status in
             // Only .denied flags the banner; .notDetermined keeps it silent.
-            self?.appState.notificationsBlocked = (status == .denied)
+            self?.update(\.notificationsBlocked, status == .denied)
         }
     }
 
@@ -876,7 +942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoToggleTimes.append(now)
         autoToggleTimes.removeAll { now.timeIntervalSince($0) > Self.fluctuationWindow }
         guard autoToggleTimes.count >= Self.fluctuationThreshold else { return }
-        guard settings.notificationsEnabled, !hasNotifiedFluctuation else { return }
+        guard settings.notificationsEnabled, isSessionActive, !hasNotifiedFluctuation else { return }
         hasNotifiedFluctuation = true
         Notifier.shared.notifyFluctuation()
     }
@@ -886,7 +952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applySaver(on, source: .manual)
     }
 
-    // Idempotent blink-timer teardown; the next applySaver completion repaints.
+    // Idempotent blink-timer teardown; the caller repaints.
     private func cancelBlinkIfActive() {
         guard blinkTimer != nil else { return }
         blinkTimer?.invalidate()
@@ -911,7 +977,8 @@ extension AppDelegate: NSStatusItemExpandedInterfaceDelegate {
         // macOS may end the session when the focus moves. If it moved to our color panel,
         // the user still works in the menu.
         if sessionEnd == nil, NSColorPanel.sharedColorPanelExists, NSColorPanel.shared.isVisible,
-           NSColorPanel.shared.frame.contains(NSEvent.mouseLocation) {
+           !pointerIsOnStatusItem,
+           NSColorPanel.shared.isKeyWindow || NSColorPanel.shared.frame.contains(NSEvent.mouseLocation) {
             highlightStatusItem()
             return
         }

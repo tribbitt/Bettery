@@ -63,7 +63,7 @@ You only see these while Automatic Energy Mode is on.
 | Turn Low Power Mode On Below | CPU | 75% | Turns Low Power Mode **on** when CPU and GPU use are both below their values |
 | | GPU | 75% | See CPU |
 | | Battery | 25% | At or below this level, Low Power Mode turns on, whatever the CPU and GPU do |
-| | Low Power Mode When Charging | Off | Keeps Low Power Mode on while the power adapter is connected |
+| | Low Power Mode When Charging | Off | Uses the same rules while the power adapter is connected. Without it, Low Power Mode is off on the adapter |
 
 Leave a gap between the two groups. CPU and GPU use goes up and down a lot, and the gap stops Low Power Mode from changing all the time. 
 
@@ -72,11 +72,13 @@ How switching works:
 - Bettery reads the load, the battery level and the power adapter every 5 seconds.
 - A high load turns Low Power Mode off at once. It turns on again after 1 minute of low load.
 - Plugging in, unplugging and the battery limit count after two readings, so a loose plug does nothing.
+- A battery that reaches the limit always turns Low Power Mode on, also if you turned it off before. If you turn it off after that, it stays off. The limit ends 2% above the value.
 - On the power adapter, Low Power Mode stays off, also at a low battery level, unless Low Power Mode When Charging is on.
 - Bettery switches once for each change. If you change Low Power Mode in Control Center or System Settings, your choice stays until the load, the adapter or the battery limit asks for another state.
 - Bettery starts the decision again when you change a threshold or turn Automatic Energy Mode on.
+- If more than one user of the Mac is logged in, only the Bettery of the user at the screen switches, with the settings of that user.
 
-How energy is measured: macOS counts the CPU energy of each process. Bettery reads the counters once a minute and shows up to 5 open apps that used 0.5 W or more, on average, over the last 2 to 3 minutes. The helpers inside an app count with it. GPU energy and Safari's web pages, which run outside the Safari app, are not in the number. Intel Macs do not have these counters, so the list stays empty there.
+How energy is measured: macOS counts the CPU energy of each process. Bettery reads the counters once a minute and shows up to 5 open apps that used 0.5 W or more, on average, over the last 2 to 3 minutes. The helpers inside an app count with it, but an app inside another one, such as Simulator in Xcode, counts by itself while it is open. GPU energy and Safari's web pages, which run outside the Safari app, are not in the number. Intel Macs do not have these counters, so the list stays empty there.
 
 **Options → Appearance**
 - **Graph**: a color for each state (Charging, Normal, Low Power Mode, Sleep)
@@ -86,25 +88,25 @@ How energy is measured: macOS counts the CPU energy of each process. Bettery rea
 - **Battery Percentage**: show or hide the percentage to the left of the icon
 - **Dark Icon**: the icon and the percentage are always black. You do not need it for a light menu bar: there the icon turns dark by itself
 - **Blink at Low Battery**: the icon blinks when the battery gets low
-- **Restore Default Colors**
+- **Restore Default Colors**: also resets the font, Dark Icon, Fill and the smileys
 
 **Party Mode**: The fill goes through all colors, and your icon is RGB! It uses almost no energy. The switch is in the color panel, which you open with a color in Appearance > Fill. Party Mode and the blink stay off while Reduce Motion is on in System Settings.
 
 **Other options**
 - **Launch at Login**: Duh
 - **Notifications**: tells you when Automatic Energy Mode turns Low Power Mode on or off, and warns you if it changes often
-- **Restore Default Settings**: reset all settings in Bettery
+- **Restore Default Settings**: reset all settings in Bettery, except Launch at Login
 
 ## To avoid Bettery asking for your password every time it changes Low Power Mode:
 
-Click **Allow Changes Without a Password…** in the menu, below Low Power Mode. It installs a sudo rule, so Bettery can change Low Power Mode without asking you. You only need this once, and the row goes away after it.
+Click **Allow Changes Without a Password…** in the menu, below Low Power Mode. It installs a sudo rule, so Bettery can change Low Power Mode without asking you. You only need this once, and the row goes away after it. The rule is for your account only: every other user of the Mac clicks it once too. A user who is not an administrator needs the name and password of one.
 
 To remove it later:
 ```sh
-sudo rm -f /etc/sudoers.d/bettery-low-power /etc/sudoers.d/bettery-pmset /etc/sudoers.d/betterysaver-pmset
+sudo sh -c 'cd /etc/sudoers.d && rm -f bettery-low-power-* bettery-pmset betterysaver-pmset'
 ```
 
-The rule is in `/etc/sudoers.d/bettery-low-power` and allows two commands: `pmset -a lowpowermode 0` and `pmset -a lowpowermode 1`. The other two files are from earlier versions and allowed every `pmset` command. If you have one of them, **Allow Changes Without a Password…** shows again, and the new rule replaces them.
+This removes the rules of all users. The rule is in `/etc/sudoers.d/bettery-low-power-`, followed by your user ID, and allows two commands: `pmset -a lowpowermode 0` and `pmset -a lowpowermode 1`. The other two files are from earlier versions and allowed every `pmset` command. If you have one of them, **Allow Changes Without a Password…** shows again, and the new rule replaces them. If they belonged to another user, that user sees the row at the next opening of the menu.
 
 Without the rule, Bettery asks for your password when you use the Low Power Mode switch. Automatic Energy Mode never asks, so it cannot switch.
 

@@ -5,6 +5,7 @@ struct EnergyApp {
     let runningApp: NSRunningApplication
     let name: String
     let icon: NSImage?
+    var hasQuit = false
 }
 
 // Apple's own list of these apps is private. This one uses the energy counter that macOS
@@ -39,9 +40,11 @@ final class EnergyMonitor {
     // Highest power first.
     func appsUsingSignificantEnergy() -> [EnergyApp] {
         guard let old = snapshots.first else { return [] }
-        let watts = Self.wattsByApp(from: old, to: Self.takeSnapshot(), path: Self.executablePath)
         let apps = Self.closableApps()
-        return Self.significant(watts.filter { apps[$0.key] != nil }).compactMap { path in
+        let watts = Self.wattsByApp(from: old, to: Self.takeSnapshot()) { pid in
+            Self.executablePath(pid).flatMap { Self.owner(of: $0, among: apps.keys) }
+        }
+        return Self.significant(watts).compactMap { path in
             guard let app = apps[path] else { return nil }
             return EnergyApp(runningApp: app,
                              name: app.localizedName ?? app.bundleIdentifier ?? path,
@@ -51,7 +54,7 @@ final class EnergyMonitor {
 
     // MARK: - Arithmetic
 
-    static func wattsByApp(from old: Snapshot, to new: Snapshot, path: (pid_t) -> String?) -> [String: Double] {
+    static func wattsByApp(from old: Snapshot, to new: Snapshot, owner: (pid_t) -> String?) -> [String: Double] {
         guard new.time > old.time else { return [:] }
         let nanoseconds = Double(new.time - old.time)
         var watts: [String: Double] = [:]
@@ -66,7 +69,7 @@ final class EnergyMonitor {
                 continue        // it was already running, but its energy then is not known
             }
             // The counter can go backwards.
-            guard process.nanojoules > before, let app = path(pid).flatMap(outermostApp) else { continue }
+            guard process.nanojoules > before, let app = owner(pid) else { continue }
             watts[app, default: 0] += Double(process.nanojoules - before) / nanoseconds
         }
         return watts
@@ -79,20 +82,26 @@ final class EnergyMonitor {
             .map(\.key)
     }
 
-    // A browser helper is an app inside the browser app, and counts as the browser.
-    static func outermostApp(_ path: String) -> String? {
-        path.range(of: ".app/").map { String(path[..<$0.lowerBound]) + ".app" }
+    // The closest app around the process. A browser helper is an app inside the browser, but
+    // not one of `apps`, so it counts as the browser. Simulator, inside Xcode, is one of them.
+    static func owner(of executable: String, among apps: some Sequence<String>) -> String? {
+        apps.filter { executable.hasPrefix($0 + "/") }.max { $0.count < $1.count }
+    }
+
+    static func bundle(ofExecutable path: String) -> String? {
+        path.range(of: ".app/", options: .backwards).map { String(path[..<$0.lowerBound]) + ".app" }
     }
 
     // MARK: - System
 
+    // The path of the bundle comes from the process: bundleURL can be another path to the same app.
     private static func closableApps() -> [String: NSRunningApplication] {
         var apps: [String: NSRunningApplication] = [:]
         for app in NSWorkspace.shared.runningApplications
         where app.activationPolicy == .regular && app != .current && app.bundleIdentifier != "com.apple.finder" {
-            guard let path = executablePath(app.processIdentifier), let bundle = outermostApp(path) else { continue }
-            // Simulator is inside Xcode, so it stands for both only while Xcode is not open.
-            if apps[bundle] == nil || path.hasPrefix(bundle + "/Contents/MacOS/") { apps[bundle] = app }
+            guard let path = executablePath(app.processIdentifier), let bundle = bundle(ofExecutable: path) else { continue }
+            // Of two copies of an app that are open, the first one stands for both.
+            if apps[bundle] == nil { apps[bundle] = app }
         }
         return apps
     }

@@ -44,6 +44,7 @@ struct PartyCacheKey: Equatable {
     let pct: Int
     let enableFill: Bool
     let enableSmiley: Bool
+    let darkIcon: Bool
     let darkOutline: Bool
     let darkSmiley: Bool
     let slot: FillSlot
@@ -323,12 +324,10 @@ extension AppDelegate {
             }
 
             if self.settings.enableSmiley {
-                // partyTint = Party-on + Fill-off + no Dark Icon: smiley adopts the
-                // cycling hue so Party has a visible surface without the fill rect.
+                // Without the fill, the smiley gets the colors of Party Mode.
                 // Otherwise the smiley uses its per-slot color, or black.
-                let partyTint = !self.settings.darkIcon
+                let partyTint = !self.settings.enableFill
                     && self.isPartyState(percentage: percentage, state: state)
-                    && !self.settings.enableFill
                 if partyTint, let smiley = assets.smileyCG,
                    let cg = NSGraphicsContext.current?.cgContext {
                     cg.saveGState()
@@ -422,6 +421,7 @@ extension AppDelegate {
             pct: Int(lastBatteryPct.rounded()),
             enableFill: settings.enableFill,
             enableSmiley: settings.enableSmiley,
+            darkIcon: settings.darkIcon,
             darkOutline: darkOutline,
             darkSmiley: darkSmiley(for: activeSlot),
             slot: activeSlot,
@@ -438,6 +438,8 @@ extension AppDelegate {
 
         button.image = NSImage(size: cache.size)
         updatePartyLayerFrame()
+        // Copies of the icon on other displays show the layer without its animation.
+        layer.contents = cache.frames[0]
         layer.isHidden = false
 
         let anim = CAKeyframeAnimation(keyPath: "contents")
@@ -475,13 +477,11 @@ extension AppDelegate {
     func extractSmileyImage(_ cg: CGImage) -> CGImage? {
         let origW = cg.width, origH = cg.height
         let w = origW + 2, h = origH + 2
-        let bpp = 4, bpr = w * bpp
+        let bpp = 4
         var pixels = [UInt8](repeating: 0, count: w * h * bpp)
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let scan = CGContext(data: &pixels, width: w, height: h,
-                                   bitsPerComponent: 8, bytesPerRow: bpr, space: cs,
-                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        scan.draw(cg, in: CGRect(x: 1, y: 1, width: origW, height: origH))
+        guard Self.withContext(&pixels, width: w, height: h, {
+            $0.draw(cg, in: CGRect(x: 1, y: 1, width: origW, height: origH))
+        }) != nil else { return nil }
 
         // Pass 1: flood-fill exterior from the (0,0) padding pixel using flat indices.
         var exterior = [UInt8](repeating: 0, count: w * h)
@@ -547,12 +547,19 @@ extension AppDelegate {
                 foundAny = true
             }
         }
-        guard foundAny,
-              let outCtx = CGContext(data: &smileyBuf, width: origW, height: origH,
-                                     bitsPerComponent: 8, bytesPerRow: outBpr, space: cs,
-                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        return outCtx.makeImage()
+        guard foundAny else { return nil }
+        return Self.withContext(&smileyBuf, width: origW, height: origH) { $0.makeImage() } ?? nil
+    }
+
+    // Draws in `pixels` (RGBA). The context must not leave the closure: it keeps a pointer to
+    // the array, which is valid only there.
+    private static func withContext<Result>(_ pixels: inout [UInt8], width: Int, height: Int,
+                                            _ body: (CGContext) -> Result) -> Result? {
+        pixels.withUnsafeMutableBytes {
+            CGContext(data: $0.baseAddress, width: width, height: height,
+                      bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue).map(body)
+        }
     }
 
     // Bounding-box crop to non-transparent pixels.
@@ -560,12 +567,9 @@ extension AppDelegate {
         let w = cg.width, h = cg.height
         let bpp = 4, bpr = bpp * w
         var pixels = [UInt8](repeating: 0, count: w * h * bpp)
-        let cs = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(data: &pixels, width: w, height: h,
-                                  bitsPerComponent: 8, bytesPerRow: bpr,
-                                  space: cs,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard Self.withContext(&pixels, width: w, height: h, {
+            $0.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }) != nil else { return nil }
 
         var minX = w, minY = h, maxX = -1, maxY = -1
         for y in 0..<h {
