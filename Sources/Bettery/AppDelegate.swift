@@ -13,6 +13,8 @@ private extension Publisher where Failure == Never {
 // Top-anchored panel: expands downward from a fixed top edge.
 final class TopAnchoredPanel: NSPanel {
     var topY: CGFloat = 0
+    var onCancel: (() -> Void)?
+
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         var rect = frameRect
         if topY > 0 { rect.origin.y = topY - rect.size.height }
@@ -21,6 +23,10 @@ final class TopAnchoredPanel: NSPanel {
     // ColorPicker needs both true so its popover can become key/main.
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
 
     // Skip Auto Layout while offscreen otherwise NSDisplayCycle reloads
     // everything on every CA transaction commit
@@ -37,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     private var panel: TopAnchoredPanel!
     private var eventMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
 
     let settings = Settings.shared
     private let history = BatteryHistory.shared
@@ -123,7 +130,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    deinit {
+        removePanelMonitors()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        removePanelMonitors()
         let nc = NSWorkspace.shared.notificationCenter
         [wakeObserver, screenSleepObserver, screenWakeObserver]
             .compactMap { $0 }
@@ -183,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.imageHugsTitle = true
             button.action = #selector(togglePanel(_:))
             button.target = self
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
             // Sublayer hosts the party-mode CAKeyframeAnimation; aligned to the
             // cell's imageRect, hidden until party is active.
             button.wantsLayer = true
@@ -462,6 +475,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.animationBehavior = .none
         panel.isMovable = false
         panel.hasShadow = true
+        // Manage deactivation explicitly via didResignActiveNotification so monitors are torn down.
+        panel.hidesOnDeactivate = false
+        panel.onCancel = { [weak self] in self?.hidePanel() }
     }
 
     @objc private func togglePanel(_ sender: Any?) {
@@ -502,18 +518,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
 
-        // Global monitor fires only on clicks in OTHER apps — our own panel,
-        // popovers, and NSColorPanel don't trigger it.
+        // Drop any stale monitors before installing fresh ones.
+        removePanelMonitors()
+
+        // Global monitor fires on clicks in other apps (and can fire for status-bar
+        // clicks when inactive). Ignore clicks inside our status-bar button so
+        // togglePanel closes the panel instead of closing and immediately reopening.
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self else { return }
+            if let buttonFrame = self.statusItem.button?.window?.frame,
+               buttonFrame.contains(NSEvent.mouseLocation) {
+                return
+            }
+            self.hidePanel()
+        }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
             self?.hidePanel()
         }
     }
 
     private func hidePanel() {
         panel.orderOut(nil)
+        removePanelMonitors()
+    }
+
+    private func removePanelMonitors() {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
+        }
+        if let observer = resignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignActiveObserver = nil
         }
     }
 
