@@ -277,15 +277,18 @@ final class Settings: ObservableObject {
 
     // MARK: - Font helper
 
-    // Four reserved tags → system font with Design variant (weight honored).
-    // Anything else is treated as an installed family via Font.custom (weight ignored).
-    func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+    // Four reserved tags → system font with a design. Anything else is an installed font
+    // family, which gets the size that macOS gives to the text style.
+    func font(_ style: Font.TextStyle, weight: Font.Weight = .regular) -> Font {
         switch fontFamily {
-        case "system":     return .system(size: size, weight: weight, design: .default)
-        case "rounded":    return .system(size: size, weight: weight, design: .rounded)
-        case "monospaced": return .system(size: size, weight: weight, design: .monospaced)
-        case "serif":      return .system(size: size, weight: weight, design: .serif)
-        default:           return .custom(fontFamily, size: size)
+        case "system":     return .system(style, design: .default, weight: weight)
+        case "rounded":    return .system(style, design: .rounded, weight: weight)
+        case "monospaced": return .system(style, design: .monospaced, weight: weight)
+        case "serif":      return .system(style, design: .serif, weight: weight)
+        default:
+            let nsStyle: NSFont.TextStyle = style == .subheadline ? .subheadline : .body
+            return .custom(fontFamily, size: NSFont.preferredFont(forTextStyle: nsStyle).pointSize, relativeTo: style)
+                .weight(weight)
         }
     }
 

@@ -66,7 +66,7 @@ struct BatteryChart: Equatable {
     }
 
     // The bar shows the mean level. A low level must not disappear in the mean, so one low
-    // sample is enough for red. Low-Power Mode and sleep need more than half of the bar.
+    // sample is enough for red. Low Power Mode and sleep need more than half of the bar.
     // A sample counts for the time until the next one, because they are not evenly spaced.
     private static func bars(samples: [BatterySample], sleep: [SleepInterval], start: Date) -> [Bar] {
         struct Slot { var sum = 0.0, time = 0.0, saverTime = 0.0, low = false }

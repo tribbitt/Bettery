@@ -1,4 +1,4 @@
-// Decides when automatic mode switches Low-Power Mode. It gets one reading every 5 seconds
+// Decides when automatic mode switches Low Power Mode. It gets one reading every 5 seconds
 // and answers once for each change of the wanted state, so a later change by the user stays
 // until the wanted state changes again.
 struct SaverPolicy {
@@ -34,7 +34,7 @@ struct SaverPolicy {
     private var pending: Cause?
     private var pendingReadings = 0
 
-    // The state to switch to, or nil to leave Low-Power Mode as it is.
+    // The state to switch to, or nil to leave Low Power Mode as it is.
     mutating func decide(_ reading: Reading, _ thresholds: Thresholds) -> Bool? {
         if thresholds != self.thresholds {
             self = SaverPolicy()

@@ -6,12 +6,12 @@ A drop-in replacement for the MacOS menu bar Battery widget. Offers convenience,
 
 ## Features
 
-- **Automatic Energy Mode**: If you're running an intensive app, Bettery assumes that's not the time to save battery. Past a threshold you can set, Bettery toggles Low-Power Mode on/off for you based on live CPU/GPU load, with a battery-percentage floor so it stays on when you're running low.
-- **Instant updates**: The icon changes as soon as you plug in, unplug, or change Low-Power Mode. 
-- **Menu-bar icon**: Fills like the native battery icon with state-aware (customizable!) colors, plus an optional smiley that frowns when battery gets low. 
-- **24-hour battery graph**: A small version of the Battery Level graph in System Settings. Each bar shows 30 minutes. Low-Power Mode is yellow, and 10% or less is red. 
-- **Significant-energy apps**: See and kill apps that are draining your battery with one click. 
-- **Customization**: Change graph and fill colors (including a Party Mode which makes the widget RGB), font, smiley face, light/dark overlay, and more. 
+- **Automatic Energy Mode**: If you're running an intensive app, Bettery assumes that's not the time to save battery. Past a threshold you can set, Bettery turns Low Power Mode on and off for you based on live CPU/GPU load, with a battery-percentage floor so it stays on when you're running low.
+- **Instant updates**: The icon changes as soon as you plug in, unplug, or change Low Power Mode. 
+- **Menu-bar icon**: Fills like the macOS battery icon, with a color for each state that you can change, plus an optional smiley that frowns when the battery gets low. It turns dark on a light menu bar. 
+- **24-hour battery graph**: A small version of the Battery Level graph in System Settings. Each bar shows 30 minutes. Low Power Mode is yellow, and 10% or less is red. 
+- **Using Significant Energy**: See the apps that drain your battery, and quit them with one click. 
+- **Customization**: Change graph and fill colors (including a Party Mode which makes the widget RGB), font, smiley, and more. 
 
 ## Requirements
 
@@ -21,6 +21,8 @@ A drop-in replacement for the MacOS menu bar Battery widget. Offers convenience,
 ## Installation
 
 ### Build from source
+
+You need Xcode 27 or later.
 
 ```sh
 git clone https://github.com/your-username/Bettery
@@ -38,70 +40,73 @@ Move `Bettery.app` to `/Applications` and launch it.
 
 ## Usage
 
-Click the battery icon in the menu bar to see options.
+Click the battery icon in the menu bar to open the menu. It has the order and the names of the macOS Battery menu, and adds the graph and the options.
 
-**Main panel**
-- Scrolling 24-hour battery graph
-- Check current power source
-- See and kill apps using significant energy
-- **Automatic Energy Mode**: auto-toggles Low-Power mode
-- **Low-Power Mode**: maybe you need low power mode on, even with a demanding task, or are near a power source and can afford leaving it off. Control low-power mode manually. Turning this on disables Automatic Energy Mode. 
+**Menu**
+- **Battery**: the power source, and how long until the battery is fully charged. If you hide the percentage in the menu bar, it shows here
+- 24-hour battery graph
+- **Automatic Energy Mode**: turns Low Power Mode on and off for you
+- **Low Power Mode**: turn it on or off yourself, for example because you are near a power source. This turns off Automatic Energy Mode
+- **Using Significant Energy**: the apps that use the most energy, each with a Quit button
+- **Options**: see below
+- **Battery Settings…**: opens Battery in System Settings
+- **Quit Bettery**
 
-**Options → Toggle Thresholds**
+**Options → Thresholds**
 
-These settings are only visible when Automatic Energy Mode is on
+You only see these while Automatic Energy Mode is on.
 
-| Setting | Default | What is this |
-|---|---|---|
-| Low-Power Off at CPU | 85% | Turn Low-Power Mode **off** when CPU rises above this |
-| Low-Power Off at GPU | 85% | Turn Low-Power Mode **off** when GPU rises above this |
-| Low-Power On at CPU  | 75% | Turn Low-Power Mode **on** when CPU drops below this |
-| Low-Power On at GPU  | 75% | Turn Low-Power Mode **on** when GPU drops below this |
-| Low-Power On at Battery | 25% | At or below this battery level, Low-Power Mode turns on regardless of CPU/GPU |
-| Low-Power On When Charging | Off | Keep Low-Power Mode active even when plugged in |
+| Group | Setting | Default | What it does |
+|---|---|---|---|
+| Turn Low Power Mode Off Above | CPU | 85% | Turns Low Power Mode **off** when CPU use rises above this |
+| | GPU | 85% | Turns Low Power Mode **off** when GPU use rises above this |
+| Turn Low Power Mode On Below | CPU | 75% | Turns Low Power Mode **on** when CPU and GPU use are both below their values |
+| | GPU | 75% | See CPU |
+| | Battery | 25% | At or below this level, Low Power Mode turns on, whatever the CPU and GPU do |
+| | Low Power Mode When Charging | Off | Keeps Low Power Mode on while the power adapter is connected |
 
-You should probably leave a gap between toggle-on and toggle-off thresholds. CPU/GPU usage can be spike-y or unstable, and the gap prevents rapid toggling on/off. 
+Leave a gap between the two groups. CPU and GPU use goes up and down a lot, and the gap stops Low Power Mode from changing all the time. 
 
 How switching works:
 
 - Bettery reads the load, the battery level and the power adapter every 5 seconds.
-- A high load turns Low-Power Mode off at once. It turns on again after 1 minute of low load.
+- A high load turns Low Power Mode off at once. It turns on again after 1 minute of low load.
 - Plugging in, unplugging and the battery limit count after two readings, so a loose plug does nothing.
-- On the power adapter, Low-Power Mode stays off, also at a low battery level, unless "Low-Power On When Charging" is on.
-- Bettery switches once for each change. If you change Low-Power Mode in Control Center or System Settings, your choice stays until the load, the adapter or the battery limit asks for another state.
+- On the power adapter, Low Power Mode stays off, also at a low battery level, unless Low Power Mode When Charging is on.
+- Bettery switches once for each change. If you change Low Power Mode in Control Center or System Settings, your choice stays until the load, the adapter or the battery limit asks for another state.
 - Bettery starts the decision again when you change a threshold or turn Automatic Energy Mode on.
 
 How energy is measured: macOS counts the CPU energy of each process. Bettery reads the counters once a minute and shows up to 5 open apps that used 0.5 W or more, on average, over the last 2 to 3 minutes. The helpers inside an app count with it. GPU energy and Safari's web pages, which run outside the Safari app, are not in the number. Intel Macs do not have these counters, so the list stays empty there.
 
 **Options → Appearance**
-- **Graph tab**: Color per state (Charging, Normal, Low-Power Mode, Sleep)
-- **Fill tab**: Battery icon smiley and fill color per state (Charging, Normal, Low-Power Mode, Low-Battery), plus an Enable Fill toggle
+- **Graph**: a color for each state (Charging, Normal, Low Power Mode, Sleep)
+- **Fill**: show or hide the fill of the icon, with a color for each state (Charging, Normal, Low Power Mode, Low Battery)
+- **Smiley**: show or hide the smiley, with a face and a color for each state
 - **Font**: System or any installed font family
-- **Battery Percentage**: Show/hide battery percent to the left of the icon
-- **Smiley**: Show/hide the smiley overlay. 
-- **Dark Icon**: Icon and text are black. For if your menu bar is white of you have a light background.
-- **Warning Blink at Low Battery**: Flash the icon when you cross into low battery/
+- **Battery Percentage**: show or hide the percentage to the left of the icon
+- **Dark Icon**: the icon and the percentage are always black. You do not need it for a light menu bar: there the icon turns dark by itself
+- **Blink at Low Battery**: the icon blinks when the battery gets low
+- **Restore Default Colors**
 
-**Party Mode**: Fill color cycles through chroma, and your icon is RGB! Should not have much meaningful performance impact. This setting is in the color-picker window in Appearance > Fill. 
+**Party Mode**: The fill goes through all colors, and your icon is RGB! It uses almost no energy. The switch is in the color panel, which you open with a color in Appearance > Fill. Party Mode and the blink stay off while Reduce Motion is on in System Settings.
 
 **Other options**
 - **Launch at Login**: Duh
-- **Notifications**: Tells you when it Auto-Toggles Low-Power Mode, plus a warning if the policy starts rapidly toggling
-- **Open System Battery Settings**: shortcut to macOS Battery preferences
+- **Notifications**: tells you when Automatic Energy Mode turns Low Power Mode on or off, and warns you if it changes often
 - **Restore Default Settings**: reset all settings in Bettery
 
-## To avoid Bettery asking for perms every time it tries to toggle your Energy Mode:
+## To avoid Bettery asking for your password every time it changes Low Power Mode:
 
-When first launched, there should be a highlighted banner at the top of the drop-down which lets you install a sudoers rule so Bettery can toggle Low Power Mode without asking you every time. This is a one-time thing. 
+Click **Allow Changes Without a Password…** in the menu, below Low Power Mode. It installs a sudo rule, so Bettery can change Low Power Mode without asking you. You only need this once, and the row goes away after it.
 
 To remove it later:
 ```sh
 sudo rm -f /etc/sudoers.d/bettery-low-power /etc/sudoers.d/bettery-pmset /etc/sudoers.d/betterysaver-pmset
 ```
 
-The rule is in `/etc/sudoers.d/bettery-low-power` and allows two commands: `pmset -a lowpowermode 0` and `pmset -a lowpowermode 1`. The other two files are from earlier versions and allowed every `pmset` command. If you have one of them, the banner shows again, and the new rule replaces them.
+The rule is in `/etc/sudoers.d/bettery-low-power` and allows two commands: `pmset -a lowpowermode 0` and `pmset -a lowpowermode 1`. The other two files are from earlier versions and allowed every `pmset` command. If you have one of them, **Allow Changes Without a Password…** shows again, and the new rule replaces them.
 
-Without the rule, Bettery asks for your password when you use the Low-Power Mode switch. Automatic Energy Mode never asks, so it cannot switch.
+Without the rule, Bettery asks for your password when you use the Low Power Mode switch. Automatic Energy Mode never asks, so it cannot switch.
 
 ## Tests
 

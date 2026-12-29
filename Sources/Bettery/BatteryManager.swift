@@ -56,8 +56,6 @@ final class BatteryManager {
         Double(capacity) * 100 / Double(maxCapacity)
     }
 
-    func powerSourceName() -> String { readPowerSource().powerSourceName }
-
     // Direct property read — forking pmset every 5s used to burn ~1.7% CPU.
     func isLowPowerModeEnabled() -> Bool {
         ProcessInfo.processInfo.isLowPowerModeEnabled

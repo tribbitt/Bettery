@@ -18,6 +18,13 @@ final class TopAnchoredPanel: NSPanel {
     var topY: CGFloat?
     var onCancel: (() -> Void)?
 
+    // The left edges of the menu and the status item line up, as in Apple's menus. If the
+    // menu does not fit on the screen, the right edges do.
+    static func leftEdge(below item: NSRect, width: CGFloat, screen: NSRect) -> CGFloat {
+        let x = item.minX + width <= screen.maxX ? item.minX : item.maxX - width
+        return max(min(x, screen.maxX - width), screen.minX)
+    }
+
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         var rect = frameRect
         if let topY { rect.origin.y = topY - rect.size.height }
@@ -50,6 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var switchObserver: AnyCancellable?
     // The app that had the focus when the panel opened.
     private var userApp: NSRunningApplication?
+    // Set while closePanel ends the macOS 27 session itself; the value is its `returningFocus`.
+    private var sessionEnd: Bool?
 
     let settings = Settings.shared
     private let history = BatteryHistory.shared
@@ -67,9 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var colorPanelCloseObserver: NSObjectProtocol?
     private var powerModeObserver: NSObjectProtocol?
     private var powerSourceHook: CFRunLoopSource?
-    // True while Low-Power Mode or the sudoers rule changes, so that only one change runs
+    // True while Low Power Mode or the sudoers rule changes, so that only one change runs
     // and only one password dialog is open.
     private var isApplyingChange = false
+    // On a light menu bar the white outline and smiley need to be black.
+    var menuBarIsLight = false
+    private var appearanceObserver: NSKeyValueObservation?
     // no Party Mode chroma cycling when the screen is off cus no point
     private var screenAsleep = false
 
@@ -192,6 +204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            // The menu was placed for the screens before the change.
+            self.closePanel()
             self.lastIconKey = nil
             self.partyCache = nil
             self.partyAnimationKey = nil
@@ -214,7 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return main
     }
 
-    // Shows plug, unplug, percentage and Low-Power Mode changes at once. The
+    // Shows plug, unplug, percentage and Low Power Mode changes at once. The
     // 5-sec timer stays as the fallback if either hook is missing or silent.
     private func observePower() {
         let context = Unmanaged.passUnretained(self).toOpaque()
@@ -235,9 +249,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Status item
 
-    // Digits of equal width, so that the other menu-bar icons do not move when the
-    // percentage changes.
-    private static let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    // The size of the menu-bar text, which the user can change in System Settings. Digits of
+    // equal width, so that the other menu-bar icons do not move when the percentage changes.
+    private static var titleFont: NSFont {
+        .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
+    }
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -246,10 +262,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.imagePosition = .imageRight
             button.font = Self.titleFont
             button.imageHugsTitle = true
-            button.action = #selector(togglePanel(_:))
-            button.target = self
-            // Fire on mouse down so closing the open panel doesn't race with mouse up.
-            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            if #available(macOS 27, *) {
+                statusItem.expandedInterfaceDelegate = self
+            } else {
+                button.action = #selector(togglePanel(_:))
+                button.target = self
+                // Fire on mouse down so closing the open panel doesn't race with mouse up.
+                button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            }
+            appearanceObserver = button.observe(\.effectiveAppearance, options: .initial) { [weak self] button, _ in
+                let isLight = button.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
+                guard let self, self.menuBarIsLight != isLight else { return }
+                self.menuBarIsLight = isLight
+                DispatchQueue.main.async { self.refreshIcon() }
+            }
             // Sublayer hosts the party-mode CAKeyframeAnimation; aligned to the
             // cell's imageRect, hidden until party is active.
             button.wantsLayer = true
@@ -339,6 +365,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
         .sink { [weak self] in self?.syncPartyTimer() }
         .store(in: &cancellables)
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
+            .sink { [weak self] _ in self?.syncPartyTimer() }
+            .store(in: &cancellables)
         syncPartyTimer()
     }
 
@@ -377,7 +407,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Dark Icon = black via attributedTitle; otherwise plain .title so
     // macOS picks the auto menubar color (light/dark aware).
-    // icon itself won't be native bc 
     private func updateMenuBarTitle(percentage: Double) {
         let pct = max(0, min(100, Int(percentage.rounded())))
         let newTitle = settings.showPercentage ? "\(pct)%" : ""
@@ -391,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if lastAppliedTitle == newTitle, lastAppliedDark == dark { return }
 
         let widthChanged = lastAppliedTitle != newTitle
+        button.font = Self.titleFont
         if dark {
             button.attributedTitle = NSAttributedString(
                 string: newTitle,
@@ -439,7 +469,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // 3-second warning blink. Idempotent — re-trigger during a blink is a no-op.
     private func triggerLowBatteryBlink() {
-        guard blinkTimer == nil else { return }
+        guard blinkTimer == nil, !reducesMotion else { return }
         blinkPhase = 0
         stopPartyAnimation()
         renderBlinkFrame()
@@ -475,8 +505,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func isPartyState(percentage: Double, state: BatteryState) -> Bool {
-        settings.isParty(for: fillSlot(percentage: percentage, state: state))
+        !reducesMotion && settings.isParty(for: fillSlot(percentage: percentage, state: state))
     }
+
+    private var reducesMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
     private var currentStateIsParty: Bool {
         isPartyState(percentage: lastBatteryPct, state: lastBatteryState)
@@ -515,9 +547,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings,
             state: appState,
             onQuit: { NSApp.terminate(nil) },
-            onToggle: { [weak self] on in self?.manualToggle(on) },
-            onInstallSudoers: { [weak self] completion in
-                self?.runChange({ $0.installSudoersRule() }, completion: completion)
+            onToggle: { [weak self] on in
+                // The change takes a moment; the switch must not wait for it.
+                self?.appState.saverOn = on
+                self?.manualToggle(on)
+            },
+            onSetUp: { [weak self] in self?.setUpSilentSwitching() },
+            onOpenSettings: { [weak self] in
+                self?.closePanel()
+                guard let url = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") else { return }
+                NSWorkspace.shared.open(url)
             }
         )
         // .preferredContentSize lets the panel auto-resize as the SwiftUI tree changes.
@@ -542,13 +581,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         created.hidesOnDeactivate = false
         // Without this, opening it over a full-screen app shows it on another Space.
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        created.onCancel = { [weak self] in self?.hidePanel(returningFocus: true) }
+        created.onCancel = { [weak self] in self?.closePanel(returningFocus: true) }
         return created
     }
 
+    // Shows a macOS password dialog, so the row in the menu must say what it waits for.
+    private func setUpSilentSwitching() {
+        guard !appState.isSettingUp else { return }
+        appState.isSettingUp = true
+        runChange({ $0.installSudoersRule() }) { [appState] _ in
+            appState.isSettingUp = false
+            appState.canSwitchSilently = BatteryManager.sudoersInstalled()
+        }
+    }
+
+    // The status-item button calls this before macOS 27 only.
     @objc private func togglePanel(_ sender: Any?) {
         if panel?.isVisible == true {
-            hidePanel(returningFocus: true)
+            closePanel(returningFocus: true)
         } else {
             showPanel()
         }
@@ -568,69 +618,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // OS permission may have changed since last check.
         refreshNotificationAuthStatus()
 
-        // Anchor the panel's top to the button's bottom.
-        let buttonRect = buttonWindow.convertToScreen(
-            button.convert(button.bounds, to: nil)
-        )
-        panel.topY = buttonRect.minY
+        // The menu hangs below the status item, on the screen that shows it.
+        let item = buttonWindow.frame
+        let screen = buttonWindow.screen ?? NSScreen.main
+        let top = item.minY - MenuMetrics.gap
+        panel.topY = top
+        if let screen { appState.maxMenuHeight = top - screen.visibleFrame.minY - MenuMetrics.gap }
 
         // Force initial layout so preferredContentSize is populated.
         panel.contentViewController?.view.layoutSubtreeIfNeeded()
-        let size = panel.contentViewController?.preferredContentSize ?? CGSize(width: 280, height: 320)
-        // Right-align to button, clamped to the button's screen. Its minX is negative
-        // when the display is to the left of the main one.
-        let screenRect = (buttonWindow.screen ?? NSScreen.main)?.frame ?? buttonRect
-        let panelX = max(min(buttonRect.maxX, screenRect.maxX) - size.width, screenRect.minX)
-        panel.setFrame(NSRect(x: panelX, y: 0, width: size.width, height: size.height),
-                       display: true)
+        let size = panel.contentViewController?.preferredContentSize ?? CGSize(width: MenuMetrics.width, height: 320)
+        let left = TopAnchoredPanel.leftEdge(below: item, width: size.width, screen: screen?.frame ?? item)
+        panel.setFrame(NSRect(x: left, y: 0, width: size.width, height: size.height), display: true)
+        panel.animationBehavior = .none
         // Do not activate the app: that takes the focus from the user's window and does not
         // give it back. A key panel still gets Escape and typing, and draws active switches.
         userApp = NSWorkspace.shared.frontmostApplication
         panel.orderFrontRegardless()
         panel.makeKey()
-        // The button clears its highlight when it finishes handling the click.
-        DispatchQueue.main.async { [weak self] in
-            if self?.panel?.isVisible == true { button.highlight(true) }
-        }
+        if #unavailable(macOS 27) { highlightStatusItem() }
 
         // Drop any stale monitors before installing fresh ones.
         removePanelMonitors()
 
         // Global monitor fires on clicks in other apps (and can fire for status-bar
-        // clicks when inactive). Ignore clicks inside our status-bar button so
-        // togglePanel closes the panel instead of closing and immediately reopening.
+        // clicks when inactive). Ignore clicks on our status item: they close the menu
+        // in another way, and closing it here too would open it again.
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self else { return }
-            if let buttonFrame = self.statusItem.button?.window?.frame,
-               buttonFrame.contains(NSEvent.mouseLocation) {
-                return
-            }
-            self.hidePanel()
+            guard let self, !self.pointerIsOnStatusItem else { return }
+            self.closePanel()
         }
         let center = NSWorkspace.shared.notificationCenter
         switchObserver = center.publisher(for: NSWorkspace.didActivateApplicationNotification)
             // The color panel activates this app.
             .filter { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication != .current }
             .merge(with: center.publisher(for: NSWorkspace.activeSpaceDidChangeNotification))
-            .sink { [weak self] _ in self?.hidePanel() }
+            .sink { [weak self] _ in self?.closePanel() }
+    }
+
+    private var pointerIsOnStatusItem: Bool {
+        statusItem.button?.window?.frame.contains(NSEvent.mouseLocation) ?? false
+    }
+
+    // Not at once: the button clears its highlight when it finishes handling the click.
+    private func highlightStatusItem() {
+        DispatchQueue.main.async { [weak self] in
+            if self?.panel?.isVisible == true { self?.statusItem.button?.highlight(true) }
+        }
     }
 
     // Menu-only state, so it runs on open and on ticks while open — never while
     // the panel is closed.
-    private func refreshPanelState(saverOn: Bool? = nil, powerSourceName: String? = nil) {
-        appState.saverOn = saverOn ?? battery.isLowPowerModeEnabled()
-        appState.powerSource = powerSourceName ?? battery.powerSourceName()
+    private func refreshPanelState(_ reading: PowerReading? = nil) {
+        let power = reading ?? readPower()
+        appState.saverOn = power.saverOn
+        appState.percentage = Int(power.percentage.rounded())
+        appState.powerSource = power.sourceName
+        appState.chargeStatus = power.chargeStatus
+        appState.canSwitchSilently = BatteryManager.sudoersInstalled()
         if appState.significantApps.contains(where: \.runningApp.isTerminated) {
             appState.significantApps.removeAll(where: \.runningApp.isTerminated)
         }
     }
 
+    // Every way to close the menu goes through here, except a click on the status item on
+    // macOS 27: there the end of the session closes it.
+    private func closePanel(returningFocus: Bool = false) {
+        if #available(macOS 27, *), let session = statusItem.expandedInterfaceSession {
+            sessionEnd = returningFocus
+            session.cancel()
+            sessionEnd = nil
+        }
+        hidePanel(returningFocus: returningFocus)
+    }
+
     // `returningFocus` is false when the user has already chosen another app.
-    private func hidePanel(returningFocus: Bool = false) {
+    private func hidePanel(returningFocus: Bool) {
+        guard let panel, panel.isVisible else { return }
         removePanelMonitors()
         // Saves the number the user is typing.
-        panel?.makeFirstResponder(nil)
-        panel?.orderOut(nil)
+        panel.makeFirstResponder(nil)
+        panel.orderOut(nil)
         statusItem.button?.highlight(false)
         if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.close() }
         // A click in the color panel activates this app.
@@ -675,7 +743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isApplyingChange else { return }
         let power = readPower()
         let stateChanged = power.state != lastBatteryState
-        // Most wake-ups only carry a new time estimate, which is never shown.
+        // Most wake-ups only carry a new time estimate, which only the open menu shows.
         // The saver switch can also change without a state change, while charging.
         guard stateChanged || power.percentage != lastBatteryPct || panelIsStale(power) else { return }
         showPower(power)
@@ -685,7 +753,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func panelIsStale(_ power: PowerReading) -> Bool {
         panel?.isVisible == true
-            && (appState.saverOn != power.saverOn || appState.powerSource != power.sourceName)
+            && (appState.saverOn != power.saverOn || appState.powerSource != power.sourceName
+                || appState.chargeStatus != power.chargeStatus)
     }
 
     private struct PowerReading {
@@ -693,6 +762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let charging: Bool
         let saverOn: Bool
         let sourceName: String
+        let chargeStatus: String?
         var state: BatteryState { charging ? .charging : saverOn ? .saverOn : .saverOff }
     }
 
@@ -705,7 +775,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             percentage: power.percentage ?? lastBatteryPct,
             charging: power.isCharging ?? (lastBatteryState == .charging),
             saverOn: saverOn ?? battery.isLowPowerModeEnabled(),
-            sourceName: power.powerSourceName
+            sourceName: power.powerSourceName,
+            chargeStatus: power.chargeStatus
         )
     }
 
@@ -714,7 +785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // @Published write invalidates the SwiftUI tree whether or not it is
         // on screen.
         if panel?.isVisible == true {
-            refreshPanelState(saverOn: power.saverOn, powerSourceName: power.sourceName)
+            refreshPanelState(power)
         }
         updateMenuBarTitle(percentage: power.percentage)
 
@@ -757,7 +828,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applySaver(_ on: Bool, source: ToggleSource) {
         runChange({ $0.setLowPowerMode(on, mayPrompt: source == .manual) }) { [weak self] ok in
-            guard let self, ok else { return }
+            guard let self else { return }
+            guard ok else {
+                self.appState.saverOn = self.battery.isLowPowerModeEnabled()
+                return
+            }
             if source == .manual {
                 self.settings.autoBoost = false
                 self.cancelBlinkIfActive()
@@ -817,5 +892,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         blinkTimer?.invalidate()
         blinkTimer = nil
         blinkPhase = 0
+    }
+}
+
+// MARK: - Status-item session
+
+// With this delegate AppKit handles the clicks on the status item, its highlight, and the
+// keyboard navigation of the menu bar. SwiftUI's MenuBarExtra works in the same way.
+@available(macOS 27, *)
+extension AppDelegate: NSStatusItemExpandedInterfaceDelegate {
+    func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
+        guard panel?.isVisible == true else { return showPanel() }
+        // The menu stayed open without a session (see below), so this click closes it.
+        DispatchQueue.main.async { [weak self] in self?.closePanel(returningFocus: true) }
+    }
+
+    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+        // macOS may end the session when the focus moves. If it moved to our color panel,
+        // the user still works in the menu.
+        if sessionEnd == nil, NSColorPanel.sharedColorPanelExists, NSColorPanel.shared.isVisible,
+           NSColorPanel.shared.frame.contains(NSEvent.mouseLocation) {
+            highlightStatusItem()
+            return
+        }
+        if animated { panel?.animationBehavior = .utilityWindow }
+        hidePanel(returningFocus: sessionEnd ?? pointerIsOnStatusItem)
     }
 }

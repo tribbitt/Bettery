@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - Icon asset
 
 // Loaded once per PNG: cropped source, smiley-only mask, smiley-erased outline,
-// plus pre-rasterized dark variants so Dark Icon doesn't re-tint per frame.
+// plus pre-rasterized dark variants so a dark icon doesn't re-tint per frame.
 struct IconAsset {
     let croppedCG: CGImage
     let smileyCG: CGImage?
@@ -28,7 +28,8 @@ struct IconKey: Equatable {
     let slot: FillSlot
     let enableFill: Bool
     let enableSmiley: Bool
-    let darkIcon: Bool
+    let darkOutline: Bool
+    let darkSmiley: Bool
     let assetName: String
     let fillColor: Color
     let smileyColor: Color
@@ -43,7 +44,8 @@ struct PartyCacheKey: Equatable {
     let pct: Int
     let enableFill: Bool
     let enableSmiley: Bool
-    let darkIcon: Bool
+    let darkOutline: Bool
+    let darkSmiley: Bool
     let slot: FillSlot
     let smileyAssetName: String
     let smileyColor: Color
@@ -195,6 +197,19 @@ extension AppDelegate {
         return ctx.makeImage()
     }
 
+    // MARK: Dark parts
+
+    // Black on a light menu bar, as the icons of macOS, or always with Dark Icon.
+    var darkOutline: Bool { settings.darkIcon || menuBarIsLight }
+
+    // On a light menu bar only a white smiley turns black: other colors are the user's choice.
+    func darkSmiley(for slot: FillSlot) -> Bool {
+        if settings.darkIcon { return true }
+        guard menuBarIsLight,
+              let color = NSColor(settings.smileyColor(for: slot).wrappedValue).usingColorSpace(.sRGB) else { return false }
+        return min(color.redComponent, color.greenComponent, color.blueComponent) > 0.98
+    }
+
     // MARK: Compose icon
 
     // GOTCHA: never hand AppKit a closure-backed NSImage(size:flipped:) for the
@@ -206,8 +221,8 @@ extension AppDelegate {
         // Trade-off of baking: unlike a closure-backed image, a bitmap cannot
         // redraw itself at the destination's resolution. Bake at the highest
         // backing scale attached, so the icon is never under-sampled when the
-        // menu bar moves to a Retina display. iconScaleDidChange() rebakes when
-        // the screen set changes.
+        // menu bar moves to a Retina display. AppDelegate rebakes
+        // when the screen set changes.
         let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0
         let pxW = max(1, Int((size.width  * scale).rounded()))
         let pxH = max(1, Int((size.height * scale).rounded()))
@@ -290,8 +305,8 @@ extension AppDelegate {
 
             // Smiley on: cropped PNG at 75% under, smiley repaint at 100% for crispness.
             // Smiley off: outlineCG (smiley pixels erased) at 100% so dots don't bleed.
-            // Dark Icon swaps in pre-rasterized black variants — no per-frame tinting.
-            let darkOn = self.settings.darkIcon
+            // The dark parts are pre-rasterized black variants — no per-frame tinting.
+            let darkOn = self.darkOutline
             if self.settings.enableSmiley && assets.smileyCG != nil {
                 let bg = darkOn ? (assets.darkCroppedCG ?? assets.croppedCG) : assets.croppedCG
                 NSImage(cgImage: bg, size: rect.size)
@@ -308,10 +323,10 @@ extension AppDelegate {
             }
 
             if self.settings.enableSmiley {
-                // partyTint = Party-on + Fill-off + light mode: smiley adopts the
+                // partyTint = Party-on + Fill-off + no Dark Icon: smiley adopts the
                 // cycling hue so Party has a visible surface without the fill rect.
-                // Otherwise the smiley uses its per-slot color (Dark Icon = black).
-                let partyTint = !darkOn
+                // Otherwise the smiley uses its per-slot color, or black.
+                let partyTint = !self.settings.darkIcon
                     && self.isPartyState(percentage: percentage, state: state)
                     && !self.settings.enableFill
                 if partyTint, let smiley = assets.smileyCG,
@@ -321,7 +336,7 @@ extension AppDelegate {
                     fillColor.setFill()
                     cg.fill(rect)
                     cg.restoreGState()
-                } else if darkOn, let smiley = assets.darkSmileyCG ?? assets.smileyCG,
+                } else if self.darkSmiley(for: slot), let smiley = assets.darkSmileyCG ?? assets.smileyCG,
                           let cg = NSGraphicsContext.current?.cgContext {
                     cg.draw(smiley, in: rect)
                 } else if let smiley = assets.smileyCG,
@@ -349,7 +364,8 @@ extension AppDelegate {
             slot: slot,
             enableFill: settings.enableFill,
             enableSmiley: settings.enableSmiley,
-            darkIcon: settings.darkIcon,
+            darkOutline: darkOutline,
+            darkSmiley: darkSmiley(for: slot),
             assetName: settings.smileyAssetName(for: slot),
             fillColor: settings.fillColor(for: slot).wrappedValue,
             smileyColor: settings.smileyColor(for: slot).wrappedValue
@@ -360,7 +376,7 @@ extension AppDelegate {
     // SwiftUI→AppKit bridge in the party hot path.
     func fillNSColorForBattery(percentage: Double, state: BatteryState) -> NSColor {
         let slot = fillSlot(percentage: percentage, state: state)
-        if settings.isParty(for: slot) { return PartyLUT.color(frame: partyFrame) }
+        if isPartyState(percentage: percentage, state: state) { return PartyLUT.color(frame: partyFrame) }
         return NSColor(settings.fillColor(for: slot).wrappedValue)
     }
 
@@ -406,7 +422,8 @@ extension AppDelegate {
             pct: Int(lastBatteryPct.rounded()),
             enableFill: settings.enableFill,
             enableSmiley: settings.enableSmiley,
-            darkIcon: settings.darkIcon,
+            darkOutline: darkOutline,
+            darkSmiley: darkSmiley(for: activeSlot),
             slot: activeSlot,
             smileyAssetName: settings.smileyAssetName(for: activeSlot),
             smileyColor: settings.smileyColor(for: activeSlot).wrappedValue

@@ -2,12 +2,122 @@ import SwiftUI
 import AppKit
 import ServiceManagement
 
-// MARK: - Options rows
+// MARK: - Main menu
+
+// The order and the words follow Apple's Battery menu.
+struct MainMenuView: View {
+    @ObservedObject var history: BatteryHistory
+    @ObservedObject var settings: Settings
+    @ObservedObject var state: AppState
+    var onQuit: () -> Void
+    var onToggle: (Bool) -> Void
+    var onSetUp: () -> Void = {}
+    var onOpenSettings: () -> Void = {}
+
+    @State private var showOptions = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            BatteryGraphView(history: history, settings: settings)
+                .padding(.horizontal, MenuMetrics.margin)
+                .padding(.top, 6)
+
+            MenuDivider()
+
+            Toggle("Automatic Energy Mode", isOn: $settings.autoBoost)
+            Toggle("Low Power Mode", isOn: Binding(get: { state.saverOn }, set: { onToggle($0) }))
+            // Without the sudo rule, the switch asks for the password and automatic mode cannot switch.
+            if !state.canSwitchSilently { setUpRow }
+
+            MenuDivider()
+
+            energyApps
+
+            MenuDivider()
+
+            DisclosureGroup("Options", isExpanded: $showOptions) {
+                ScrollView { OptionsView(settings: settings, appState: state) }
+                MenuDivider()
+            }
+            Button("Battery Settings…", action: onOpenSettings)
+            Button("Quit Bettery", action: onQuit)
+        }
+        .font(settings.font(.body))
+        .menuPanel(maxHeight: state.maxMenuHeight)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack {
+                Text("Battery").font(settings.font(.body, weight: .semibold))
+                Spacer()
+                if !settings.showPercentage {
+                    Text("\(state.percentage)%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            Group {
+                Text("Power Source: \(state.powerSource)")
+                if let status = state.chargeStatus { Text(status).monospacedDigit() }
+            }
+            .font(settings.font(.subheadline))
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, MenuMetrics.margin)
+        .padding(.top, 5)
+    }
+
+    private var setUpRow: some View {
+        Button(action: onSetUp) {
+            HStack {
+                if state.isSettingUp {
+                    Label("Waiting for Your Password…", systemImage: "lock")
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                } else {
+                    Label("Allow Changes Without a Password…", systemImage: "lock.open")
+                }
+            }
+        }
+        .disabled(state.isSettingUp)
+    }
+
+    @ViewBuilder private var energyApps: some View {
+        MenuSectionHeader(title: state.significantApps.isEmpty ? "No Apps Using Significant Energy"
+                                                               : "Using Significant Energy",
+                          font: settings.font(.subheadline, weight: .semibold))
+        ForEach(state.significantApps, id: \.runningApp) { app in
+            HStack {
+                Label { Text(app.name).lineLimit(1) } icon: { Image(nsImage: app.icon ?? NSImage()).resizable() }
+                Spacer(minLength: 8)
+                Button("Quit") { quitOrReveal(app) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Quit \(app.name)")
+            }
+            .menuRow()
+        }
+    }
+
+    // Asks the app to quit, as its own Quit command does. If that fails, Activity Monitor
+    // can force it (there is no public API to select a process there).
+    private func quitOrReveal(_ app: EnergyApp) {
+        if app.runningApp.terminate() { return }
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"),
+                                           configuration: NSWorkspace.OpenConfiguration())
+    }
+}
+
+// MARK: - Options
 
 struct OptionsView: View {
     @ObservedObject var settings: Settings
     @ObservedObject var appState: AppState
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showThresholds = false
     @State private var showAppearance = false
     @State private var appearanceTab: AppearanceTab = .graph
@@ -26,7 +136,7 @@ struct OptionsView: View {
             if on { try SMAppService.mainApp.register() }
             else  { try SMAppService.mainApp.unregister() }
         } catch {
-            NSLog("Bettery: cannot turn Launch at Login \(on ? "on" : "off"): \(error)")
+            logger.error("cannot turn \(on ? "on" : "off", privacy: .public) Launch at Login: \(error.localizedDescription, privacy: .public)")
         }
         // The user turned it off in System Settings, so only they can turn it on again.
         if on, SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
@@ -35,132 +145,21 @@ struct OptionsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-
-            toggleRow(label: "Launch at Login", value: Binding(
-                get: { launchAtLogin },
-                set: { setLaunchAtLogin($0) }
-            )).padding(.vertical, 4)
-
-            Divider()
-
-            toggleRow(label: "Notifications", value: $settings.notificationsEnabled)
-                .padding(.bottom, 4)
-
-            // Only warn when the user wants notifications but the OS blocks them.
+            Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: { setLaunchAtLogin($0) }))
+            Toggle("Notifications", isOn: $settings.notificationsEnabled)
+            // Only when the user wants notifications but macOS blocks them.
             if settings.notificationsEnabled && appState.notificationsBlocked {
-                notificationsBlockedBanner
+                Button(action: openNotificationSettings) {
+                    Label("Allow Notifications in Settings…", systemImage: "bell.slash")
+                }
             }
-
             if settings.autoBoost {
-                sectionHeader(label: "Toggle Thresholds", expanded: $showThresholds)
-                if showThresholds {
-                    VStack(alignment: .leading, spacing: 0) {
-                        settingRow(label: "Low-Power Off at CPU", value: $settings.saverOffAtCPU)
-                        settingRow(label: "Low-Power Off at GPU", value: $settings.saverOffAtGPU)
-                        settingRow(label: "Low-Power On at CPU",  value: $settings.saverOnAtCPU)
-                        settingRow(label: "Low-Power On at GPU",  value: $settings.saverOnAtGPU)
-                        Divider().padding(.vertical, 4)
-                        settingRow(label: "Low-Power On at Battery", value: $settings.saverOnAtBatt)
-                        Divider().padding(.vertical, 4)
-                        toggleRow(label: "Low-Power On When Charging", value: $settings.saverOnWhileCharging)
-                    }
-                    .padding(.leading, 10)
-                    .padding(.bottom, 4)
-                }
+                DisclosureGroup("Thresholds", isExpanded: $showThresholds) { thresholds }
             }
-
-            Divider()
-
-            sectionHeader(label: "Appearance", expanded: $showAppearance)
-            if showAppearance {
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("Appearance", selection: $appearanceTab) {
-                        ForEach(AppearanceTab.allCases, id: \.self) { tab in
-                            Text(tab.rawValue).tag(tab)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-
-                    switch appearanceTab {
-                    case .graph:
-                        let clearSlot = { appState.activeFillSlot = nil }
-                        colorRow(label: "Charging",       binding: $settings.graphChargingColor, onActivate: clearSlot)
-                        colorRow(label: "Normal",         binding: $settings.graphStandardColor, onActivate: clearSlot)
-                        colorRow(label: "Low-Power Mode", binding: $settings.graphSaverColor,    onActivate: clearSlot)
-                        colorRow(label: "Sleep",          binding: $settings.graphSleepColor,    onActivate: clearSlot)
-                    case .fill:
-                        toggleRow(label: "Fill", value: $settings.enableFill)
-                        if settings.enableFill {
-                            ForEach(FillSlot.allCases, id: \.self) { slot in
-                                colorRow(label: slot.rawValue, binding: settings.fillColor(for: slot)) {
-                                    appState.activeFillSlot = slot
-                                }
-                            }
-                        }
-                    case .smiley:
-                        // No party flags on smiley rows — clear activeFillSlot so the
-                        // color panel's accessory binds to nothing on open.
-                        let clearSlot = { appState.activeFillSlot = nil }
-                        ForEach(FillSlot.allCases, id: \.self) { slot in
-                            smileyRow(slot: slot, onActivate: clearSlot)
-                        }
-                    }
-
-                    FontPickerRow(
-                        currentFont: settings.fontFamily,
-                        labelFont: settings.font(size: 12),
-                        onSelect: { settings.fontFamily = $0 }
-                    )
-                    .equatable()
-                    .padding(.top, 4)
-                    toggleRow(label: "Battery Percentage", value: $settings.showPercentage)
-                    toggleRow(label: "Smiley",             value: $settings.enableSmiley)
-                    toggleRow(label: "Dark Icon",          value: $settings.darkIcon)
-                    toggleRow(label: "Warning Blink at Low Battery", value: $settings.warningBlinkEnabled)
-                    Button("Restore Default Colors") {
-                        settings.restoreDefaultColors()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 2)
-                }
-                .padding(.leading, 10)
-                .padding(.vertical, 6)
-            }
-
-            Divider()
-
-            // System Battery pane.
-            Button {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.battery") {
-                    NSWorkspace.shared.open(url)
-                }
-            } label: {
-                Text("Open System Battery Settings")
-                    .font(settings.font(size: 13))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Divider().padding(.vertical, 4)
-
-            Button {
-                settings.restoreDefaultSettings()
-            } label: {
-                Text("Restore Default Settings")
-                    .font(settings.font(size: 13))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            DisclosureGroup("Appearance", isExpanded: $showAppearance) { appearance }
+            Button("Restore Default Settings", action: settings.restoreDefaultSettings)
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .menuStyles()
         // One XPC on appear, not per body re-eval. One more each time the menu opens,
         // because the user can change it in System Settings while the menu is closed.
         .onAppear { launchAtLogin = (SMAppService.mainApp.status == .enabled) }
@@ -170,118 +169,122 @@ struct OptionsView: View {
         }
     }
 
-    // Inline banner — opens the Notifications pane when macOS has blocked us.
-    private var notificationsBlockedBanner: some View {
-        Button {
-            // No public deep-link to a per-app page; lands on the list.
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications") {
-                NSWorkspace.shared.open(url)
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "bell.slash")
-                    .font(.system(size: 11, weight: .semibold))
-                Text("Notifications Blocked by macOS")
-                    .font(settings.font(size: 12, weight: .medium))
-                Spacer()
-                Text("Open Settings")
-                    .font(settings.font(size: 10))
-                    .foregroundColor(.white.opacity(0.7))
-            }
-            .foregroundColor(.white)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
-            .background(Color.orange)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-        }
-        .buttonStyle(.plain)
-        .padding(.bottom, 4)
+    // No public link to the page of one app; this opens the list.
+    private func openNotificationSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") else { return }
+        NSWorkspace.shared.open(url)
     }
 
-    // Disclosure header — chevron + tap target.
-    private func sectionHeader(label: String, expanded: Binding<Bool>) -> some View {
-        Button {
-            expanded.wrappedValue.toggle()
-        } label: {
-            HStack {
-                Text(label).font(settings.font(size: 12, weight: .medium))
-                Spacer()
-                Image(systemName: expanded.wrappedValue ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+    private func sectionHeader(_ title: String) -> some View {
+        MenuSectionHeader(title: title, font: settings.font(.subheadline, weight: .semibold))
     }
 
-    private func settingRow(label: String, value: Binding<Double>) -> some View {
-        HStack {
+    // MARK: Thresholds
+
+    @ViewBuilder private var thresholds: some View {
+        sectionHeader("Turn Low Power Mode Off Above")
+        thresholdRow("CPU", value: $settings.saverOffAtCPU, accessibilityLabel: "Low Power Mode Off Above CPU")
+        thresholdRow("GPU", value: $settings.saverOffAtGPU, accessibilityLabel: "Low Power Mode Off Above GPU")
+        sectionHeader("Turn Low Power Mode On Below")
+        thresholdRow("CPU", value: $settings.saverOnAtCPU, accessibilityLabel: "Low Power Mode On Below CPU")
+        thresholdRow("GPU", value: $settings.saverOnAtGPU, accessibilityLabel: "Low Power Mode On Below GPU")
+        thresholdRow("Battery", value: $settings.saverOnAtBatt, accessibilityLabel: "Low Power Mode On Below Battery")
+        Toggle("Low Power Mode When Charging", isOn: $settings.saverOnWhileCharging)
+        MenuDivider()
+    }
+
+    private func thresholdRow(_ label: String, value: Binding<Double>, accessibilityLabel: String) -> some View {
+        HStack(spacing: 4) {
             Text(label)
-                .font(settings.font(size: 12))
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 8)
             NumberField(value: value, range: 0...100)
-                .accessibilityLabel(label)
-                .frame(width: 44)
-                .font(settings.font(size: 12))
-            Text("%")
-                .font(settings.font(size: 12))
-                .foregroundColor(.secondary)
-                .frame(width: 14)
+                .accessibilityLabel(accessibilityLabel)
+                .font(.body)
+                .frame(width: 40)
+            Text("%").foregroundStyle(.secondary)
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 2)
+        .menuRow()
     }
 
-    private func toggleRow(label: String, value: Binding<Bool>) -> some View {
-        HStack {
-            Text(label)
-                .font(settings.font(size: 12))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Toggle(label, isOn: value)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .labelsHidden()
-        }
-        .padding(.vertical, 5)
-    }
+    // MARK: Appearance
 
-    // onActivate fires before NSColorPanel opens — sets activeFillSlot so the
-    // panel's accessory binds to the right per-slot Party flag.
-    private func colorRow(label: String, binding: Binding<Color>, onActivate: @escaping () -> Void = {}) -> some View {
-        HStack {
-            Text(label)
-                .font(settings.font(size: 12))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            ActivatingColorPicker(color: binding, onActivate: onActivate)
-                .accessibilityLabel(label)
-                .frame(width: 44, height: 22)
+    @ViewBuilder private var appearance: some View {
+        Picker("Appearance", selection: $appearanceTab) {
+            ForEach(AppearanceTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
-    }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .fillsMenuWidth()
+        .padding(.vertical, 4)
+        .menuRow()
 
-    // Per-slot row: label + asset Picker + color picker.
-    private func smileyRow(slot: FillSlot, onActivate: @escaping () -> Void = {}) -> some View {
-        HStack {
-            Text(slot.rawValue)
-                .font(settings.font(size: 12))
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Picker("\(slot.rawValue) Smiley", selection: settings.smileyAsset(for: slot)) {
-                ForEach(Settings.availableSmileyAssets, id: \.id) { opt in
-                    Text(opt.label).tag(opt.id)
+        switch appearanceTab {
+        case .graph:
+            colorRow("Charging",       color: $settings.graphChargingColor)
+            colorRow("Normal",         color: $settings.graphStandardColor)
+            colorRow("Low Power Mode", color: $settings.graphSaverColor)
+            colorRow("Sleep",          color: $settings.graphSleepColor)
+        case .fill:
+            Toggle("Fill", isOn: $settings.enableFill)
+            if settings.enableFill {
+                ForEach(FillSlot.allCases, id: \.self) { slot in
+                    colorRow(slot.rawValue, color: settings.fillColor(for: slot), slot: slot)
                 }
+            }
+        case .smiley:
+            Toggle("Smiley", isOn: $settings.enableSmiley)
+            if settings.enableSmiley {
+                ForEach(FillSlot.allCases, id: \.self, content: smileyRow)
+            }
+        }
+
+        MenuDivider()
+
+        FontPickerRow(currentFont: settings.fontFamily,
+                      labelFont: settings.font(.body),
+                      onSelect: { settings.fontFamily = $0 })
+            .equatable()
+        Toggle("Battery Percentage", isOn: $settings.showPercentage)
+        Toggle("Dark Icon", isOn: $settings.darkIcon)
+        Toggle("Blink at Low Battery", isOn: $settings.warningBlinkEnabled)
+            .disabled(reduceMotion)
+            .help(reduceMotion ? "Off while Reduce Motion is on in System Settings" : "")
+        Button("Restore Default Colors", action: settings.restoreDefaultColors)
+        MenuDivider()
+    }
+
+    // `slot` is set for the fill colors only: it puts the slot's Party Mode switch in the
+    // color panel.
+    private func colorRow(_ label: String, color: Binding<Color>, slot: FillSlot? = nil) -> some View {
+        HStack {
+            Text(label)
+            Spacer(minLength: 8)
+            ActivatingColorPicker(color: color) { appState.activeFillSlot = slot }
+                .fixedSize()
+                .accessibilityLabel(label)
+        }
+        .padding(.vertical, 2)
+        .menuRow()
+    }
+
+    private func smileyRow(_ slot: FillSlot) -> some View {
+        HStack(spacing: 5) {
+            Text(slot.rawValue).frame(maxWidth: .infinity, alignment: .leading)
+            Picker("\(slot.rawValue) Smiley", selection: settings.smileyAsset(for: slot)) {
+                ForEach(Settings.availableSmileyAssets, id: \.id) { Text($0.label).tag($0.id) }
             }
             .labelsHidden()
             .pickerStyle(.menu)
-            .frame(width: 110)
-            ActivatingColorPicker(color: settings.smileyColor(for: slot), onActivate: onActivate)
+            .controlSize(.small)
+            .frame(width: 88)
+            ActivatingColorPicker(color: settings.smileyColor(for: slot)) { appState.activeFillSlot = nil }
+                .fixedSize()
                 .accessibilityLabel("\(slot.rawValue) Smiley Color")
-                .frame(width: 44, height: 22)
         }
+        .padding(.vertical, 2)
+        .menuRow()
     }
-
 }
 
 // Equatable so .equatable() can skip rebuilding the ~400-item ForEach when
@@ -304,9 +307,8 @@ struct FontPickerRow: View, Equatable {
 
     var body: some View {
         HStack {
-            Text("Font")
-                .font(labelFont)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("Font").font(labelFont)
+            Spacer(minLength: 8)
             Picker("Font", selection: Binding(
                 get: { currentFont },
                 set: { onSelect($0) }
@@ -321,9 +323,11 @@ struct FontPickerRow: View, Equatable {
                 }
             }
             .pickerStyle(.menu)
+            .controlSize(.small)
             .labelsHidden()
-            .frame(width: 120)
+            .frame(maxWidth: 140, alignment: .trailing)
         }
+        .menuRow()
     }
 }
 
@@ -361,249 +365,7 @@ struct NumberField: View {
     }
 }
 
-// MARK: - Reusable menu row highlight
-
-private struct MenuRowButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        Row(configuration: configuration)
-    }
-
-    private struct Row: View {
-        let configuration: Configuration
-        @State private var isHovered = false
-
-        var body: some View {
-            configuration.label
-                .background(background)
-                .onHover { isHovered = $0 }
-                // Closing the menu may never end the hover, and the row would still look
-                // hovered when it opens again.
-                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-                    isHovered = false
-                }
-        }
-
-        private var background: Color {
-            if configuration.isPressed { return Color(nsColor: .selectedContentBackgroundColor).opacity(0.15) }
-            return isHovered ? Color.primary.opacity(0.06) : .clear
-        }
-    }
-}
-
-// Gives a ScrollView the height of its content, up to maxHeight. By itself a
-// ScrollView takes all the height it is offered.
-private struct CappedHeight: Layout {
-    let maxHeight: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let content = subviews.first else { return .zero }
-        let size = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        return CGSize(width: size.width, height: min(size.height, maxHeight))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
-    }
-}
-
-// MARK: - Main menu
-
-struct MainMenuView: View {
-    @ObservedObject var history: BatteryHistory
-    @ObservedObject var settings: Settings
-    @ObservedObject var state: AppState
-    var onQuit: () -> Void
-    var onToggle: (Bool) -> Void
-    var onInstallSudoers: (@escaping (Bool) -> Void) -> Void = { $0(false) }
-
-    @State private var showOptions = false
-    @State private var sudoersInstalled: Bool = BatteryManager.sudoersInstalled()
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-
-            BatteryGraphView(history: history, settings: settings)
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                .padding(.bottom, 4)
-
-            Divider()
-
-            // Prominent setup banner — without sudoers, every toggle prompts for password.
-            if !sudoersInstalled {
-                Button {
-                    onInstallSudoers { if $0 { sudoersInstalled = true } }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.open")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Enable Passwordless Toggling")
-                            .font(settings.font(size: 12, weight: .medium))
-                        Spacer()
-                        Text("One-Time")
-                            .font(settings.font(size: 10))
-                            .foregroundColor(.white.opacity(0.7))
-                    }
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
-                    .background(Color.accentColor)
-                }
-                .buttonStyle(.plain)
-                Divider()
-            }
-
-            HStack {
-                Text("Power Source")
-                    .font(settings.font(size: 13))
-                Spacer()
-                Text(state.powerSource)
-                    .font(settings.font(size: 12, weight: .medium))
-                    .foregroundColor(.secondary)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-
-            Divider()
-
-            // Significant-energy apps. The empty-state line stands alone — no header above it.
-            VStack(alignment: .leading, spacing: 6) {
-                if state.significantApps.isEmpty {
-                    Text("No Apps Using Significant Energy")
-                        .font(settings.font(size: 13))
-                } else {
-                    Text("Apps Using Significant Energy")
-                        .font(settings.font(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
-                    ForEach(state.significantApps, id: \.runningApp) { app in
-                        HStack(spacing: 8) {
-                            if let icon = app.icon {
-                                Image(nsImage: icon)
-                                    .resizable()
-                                    .frame(width: 16, height: 16)
-                            } else {
-                                Color.clear.frame(width: 16, height: 16)   // align with iconed rows
-                            }
-                            Text(app.name)
-                                .font(settings.font(size: 12))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer()
-                            Button("Close") { closeOrReveal(app) }
-                                .font(settings.font(size: 11))
-                                .buttonStyle(.plain)
-                                .foregroundColor(.accentColor)
-                                .accessibilityLabel("Close \(app.name)")
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            Button {
-                showOptions.toggle()
-            } label: {
-                HStack {
-                    Text("Options")
-                        .font(settings.font(size: 13))
-                    Spacer()
-                    Image(systemName: showOptions ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(MenuRowButtonStyle())
-
-            if showOptions {
-                // Taller than the screen with every section open. Scrolling only this
-                // part keeps the switches and Quit in reach.
-                CappedHeight(maxHeight: maxOptionsHeight) {
-                    ScrollView { OptionsView(settings: settings, appState: state) }
-                }
-            }
-
-            Divider()
-
-            menuRow(label: "Automatic Energy Mode", verticalPadding: 7,
-                    action: { settings.autoBoost.toggle() }) {
-                Toggle("Automatic Energy Mode", isOn: $settings.autoBoost)
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .allowsHitTesting(false)
-            }
-
-            Divider()
-
-            menuRow(label: "Low-Power Mode", verticalPadding: 7,
-                    action: { onToggle(!state.saverOn) }) {
-                Toggle("Low-Power Mode", isOn: Binding(get: { state.saverOn },
-                                                       set: { onToggle($0) }))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .allowsHitTesting(false)
-            }
-
-            Divider()
-
-            menuRow(label: "Quit", action: onQuit)
-        }
-        .frame(width: 280)
-        .background(VisualEffectBlur())
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.secondary.opacity(0.35), lineWidth: 0.5)
-        )
-    }
-
-    // The rest of the menu needs up to about 500 pt, with a banner and a few apps.
-    private var maxOptionsHeight: CGFloat {
-        max(200, (NSScreen.main?.visibleFrame.height ?? 900) - 500)
-    }
-
-    // Full-width row used for Low-Power Mode / Quit / etc.
-    private func menuRow<Trailing: View>(
-        label: String,
-        verticalPadding: CGFloat = 9,
-        action: @escaping () -> Void,
-        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
-    ) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(label).font(settings.font(size: 13))
-                Spacer()
-                trailing()
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 12)
-            .padding(.vertical, verticalPadding)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(MenuRowButtonStyle())
-    }
-
-    // Graceful Apple Event quit; falls back to surfacing Activity Monitor
-    // (no public API to pre-select a PID there).
-    private func closeOrReveal(_ app: EnergyApp) {
-        if app.runningApp.terminate() { return }
-        let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
-        NSWorkspace.shared.openApplication(at: url,
-                                            configuration: NSWorkspace.OpenConfiguration(),
-                                            completionHandler: nil)
-    }
-}
-
-// MARK: - Native vibrancy background
+// MARK: - Color wells
 
 // Fires onActivate before super so activeFillSlot is set when NSColorPanel
 // opens. SwiftUI's ColorPicker has no open hook; .simultaneousGesture is
@@ -652,36 +414,21 @@ struct ActivatingColorPicker: NSViewRepresentable {
     }
 }
 
-// Accessory strip at the bottom of NSColorPanel — Party toggle for the
-// currently open slot. AppDelegate rebuilds it when activeFillSlot changes.
+// At the bottom of the color panel while it is open for a fill color. AppDelegate builds
+// it again when activeFillSlot changes.
 struct ColorPanelAccessory: View {
     @ObservedObject var settings: Settings
     let slot: FillSlot
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack {
-            Text("Party Mode – \(slot.rawValue)")
-                .font(settings.font(size: 12))
-            Spacer()
-            Toggle("Party Mode – \(slot.rawValue)", isOn: settings.partyFlag(for: slot))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        Toggle("Party Mode – \(slot.rawValue)", isOn: settings.partyFlag(for: slot))
+            .font(settings.font(.body))
+            .toggleStyle(MenuSwitchStyle())
+            .disabled(reduceMotion)
+            .help(reduceMotion ? "Off while Reduce Motion is on in System Settings" : "")
+            .padding(.vertical, 6)
     }
-}
-
-struct VisualEffectBlur: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let v = NSVisualEffectView()
-        v.material = .popover
-        v.blendingMode = .behindWindow
-        v.state = .active
-        return v
-    }
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
 // MARK: - Shared app state
@@ -689,14 +436,21 @@ struct VisualEffectBlur: NSViewRepresentable {
 enum FillSlot: String, CaseIterable {
     case charging      = "Charging"
     case standard      = "Normal"
-    case saver         = "Low-Power Mode"
-    case lowBattery    = "Low-Battery"
+    case saver         = "Low Power Mode"
+    case lowBattery    = "Low Battery"
 }
 
 final class AppState: ObservableObject {
     @Published var saverOn: Bool = false
-    @Published var powerSource: String = "—"
+    @Published var percentage: Int = 100
+    @Published var powerSource: String = "Battery"
+    @Published var chargeStatus: String?
     @Published var significantApps: [EnergyApp] = []
+    // False until the sudo rule is installed.
+    @Published var canSwitchSilently: Bool = true
+    @Published var isSettingUp: Bool = false
+    // The space below the menu bar of the screen that shows the menu.
+    @Published var maxMenuHeight: CGFloat = .infinity
     // Which color picker is currently open (drives NSColorPanel accessory binding).
     @Published var activeFillSlot: FillSlot? = nil
     // True only on .denied — silent for .notDetermined / .authorized / etc.
