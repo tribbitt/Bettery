@@ -12,7 +12,6 @@ struct IconAsset {
     let darkCroppedCG: CGImage?
     let darkSmileyCG: CGImage?
     let darkOutlineCG: CGImage?
-    let pxToPt: CGFloat
 }
 
 // MARK: - Static icon cache key
@@ -154,7 +153,6 @@ extension AppDelegate {
                   let original = NSImage(contentsOf: url),
                   let originalCG = original.cgImage(forProposedRect: nil, context: nil, hints: nil),
                   let croppedCG = trimTransparentEdges(originalCG) else { return nil }
-            let pxToPt = original.size.width / CGFloat(originalCG.width)
             let smileyCG = extractSmileyImage(croppedCG)
             // outlineCG = cropped with smiley pixels punched out (destinationOut),
             // used when Smiley is off so dots don't bleed through at 75% alpha.
@@ -176,8 +174,7 @@ extension AppDelegate {
                 outlineCG: outlineCG,
                 darkCroppedCG: Self.tintBlack(croppedCG),
                 darkSmileyCG:  smileyCG.flatMap { Self.tintBlack($0) },
-                darkOutlineCG: outlineCG.flatMap { Self.tintBlack($0) },
-                pxToPt: pxToPt
+                darkOutlineCG: outlineCG.flatMap { Self.tintBlack($0) }
             )
         }
     }
@@ -259,11 +256,8 @@ extension AppDelegate {
         guard let assets = iconAsset(named: assetName)
                         ?? iconAsset(named: Settings.defaultSmileyAsset)
         else { return nil }
-        let scale: CGFloat = 0.38
-        let renderSize = NSSize(
-            width:  CGFloat(assets.croppedCG.width)  * assets.pxToPt * scale,
-            height: CGFloat(assets.croppedCG.height) * assets.pxToPt * scale
-        )
+        // The size of Apple's battery in the menu bar. Whole points keep the edges sharp.
+        let renderSize = NSSize(width: 26, height: 12)
         let drawFill: Bool
         let fillFraction: CGFloat
         let fillColor: NSColor

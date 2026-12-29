@@ -598,6 +598,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         created.isOpaque = false
         created.backgroundColor = .clear
         created.level = .popUpMenu
+        // macOS then fades it out when it closes, as it does with menus.
+        created.animationBehavior = .utilityWindow
         created.isMovable = false
         created.hasShadow = true
         // Hide it ourselves so that the monitors are removed too.
@@ -662,13 +664,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let size = panel.contentViewController?.preferredContentSize ?? CGSize(width: MenuMetrics.width, height: 320)
         let left = TopAnchoredPanel.leftEdge(below: item, width: size.width, visibleFrame: screen?.visibleFrame ?? item)
         panel.setFrame(NSRect(x: left, y: 0, width: size.width, height: size.height), display: true)
-        // Apple's menus open at once and fade out.
-        panel.animationBehavior = .none
         // Do not activate the app: that takes the focus from the user's window and does not
         // give it back. A key panel still gets Escape and typing, and draws active switches.
         userApp = NSWorkspace.shared.frontmostApplication
+        panel.alphaValue = 0
         panel.orderFrontRegardless()
         panel.makeKey()
+        NSAnimationContext.runAnimationGroup { fadeIn in
+            fadeIn.duration = 0.1
+            panel.animator().alphaValue = 1
+        }
         highlightStatusItem()
 
         // Drop any stale monitors before installing fresh ones.
@@ -751,7 +756,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         removePanelMonitors()
         // Saves the number the user is typing.
         panel.makeFirstResponder(nil)
-        panel.animationBehavior = .utilityWindow
         panel.orderOut(nil)
         history.isMenuOpen = false
         statusItem.button?.highlight(false)
