@@ -57,12 +57,21 @@ These settings are only visible when Automatic Energy Mode is on
 | Low-Power Off at GPU | 85% | Turn Low-Power Mode **off** when GPU rises above this |
 | Low-Power On at CPU  | 75% | Turn Low-Power Mode **on** when CPU drops below this |
 | Low-Power On at GPU  | 75% | Turn Low-Power Mode **on** when GPU drops below this |
-| Low-Power On at Battery | 25% | Below this battery level, Low-Power Mode stays on regardless of CPU/GPU |
+| Low-Power On at Battery | 25% | At or below this battery level, Low-Power Mode turns on regardless of CPU/GPU |
 | Low-Power On When Charging | Off | Keep Low-Power Mode active even when plugged in |
 
 You should probably leave a gap between toggle-on and toggle-off thresholds. CPU/GPU usage can be spike-y or unstable, and the gap prevents rapid toggling on/off. 
 
-There is a debounce for auto-toggling, but this is not accessible via settings (yet).
+How switching works:
+
+- Bettery reads the load, the battery level and the power adapter every 5 seconds.
+- A high load turns Low-Power Mode off at once. It turns on again after 1 minute of low load.
+- Plugging in, unplugging and the battery limit count after two readings, so a loose plug does nothing.
+- On the power adapter, Low-Power Mode stays off, also at a low battery level, unless "Low-Power On When Charging" is on.
+- Bettery switches once for each change. If you change Low-Power Mode in Control Center or System Settings, your choice stays until the load, the adapter or the battery limit asks for another state.
+- Bettery starts the decision again when you change a threshold or turn Automatic Energy Mode on.
+
+How energy is measured: macOS counts the CPU energy of each process. Bettery reads the counters once a minute and shows up to 5 open apps that used 0.5 W or more, on average, over the last 2 to 3 minutes. The helpers inside an app count with it. GPU energy and Safari's web pages, which run outside the Safari app, are not in the number. Intel Macs do not have these counters, so the list stays empty there.
 
 **Options → Appearance**
 - **Graph tab**: Color per state (Charging, Normal, Low-Power Mode, Sleep)
@@ -87,8 +96,20 @@ When first launched, there should be a highlighted banner at the top of the drop
 
 To remove it later:
 ```sh
-sudo rm /etc/sudoers.d/bettery-pmset
+sudo rm -f /etc/sudoers.d/bettery-low-power /etc/sudoers.d/bettery-pmset /etc/sudoers.d/betterysaver-pmset
 ```
+
+The rule is in `/etc/sudoers.d/bettery-low-power` and allows two commands: `pmset -a lowpowermode 0` and `pmset -a lowpowermode 1`. The other two files are from earlier versions and allowed every `pmset` command. If you have one of them, the banner shows again, and the new rule replaces them.
+
+Without the rule, Bettery asks for your password when you use the Low-Power Mode switch. Automatic Energy Mode never asks, so it cannot switch.
+
+## Tests
+
+```sh
+swift test
+```
+
+The tests open no window and do not use your history or settings.
 
 ## Data storage
 

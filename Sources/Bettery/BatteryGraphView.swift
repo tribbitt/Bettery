@@ -29,7 +29,13 @@ struct BatteryChart: Equatable {
     private static let lowLevel = 10.0
     // Apple fills up to 3 hours without data and leaves longer gaps empty.
     private static let maxFilledSlots = 6
-    private static let maxTimePerPercent: TimeInterval = 15 * 60
+    // After a longer gap the app was not running or the Mac was asleep. The history has a
+    // live sample every 65 seconds or more often.
+    private static let maxLiveTime: TimeInterval = 70
+    // A slow charger needs 20 minutes for 1%.
+    private static let maxTimePerPercent: TimeInterval = 45 * 60
+    // A gap this short is too narrow to see.
+    private static let maxHiddenGap: TimeInterval = 15 * 60
 
     let start: Date
     let bars: [Bar]
@@ -61,22 +67,26 @@ struct BatteryChart: Equatable {
 
     // The bar shows the mean level. A low level must not disappear in the mean, so one low
     // sample is enough for red. Low-Power Mode and sleep need more than half of the bar.
+    // A sample counts for the time until the next one, because they are not evenly spaced.
     private static func bars(samples: [BatterySample], sleep: [SleepInterval], start: Date) -> [Bar] {
-        struct Slot { var sum = 0.0, count = 0, saverCount = 0, low = false }
+        struct Slot { var sum = 0.0, time = 0.0, saverTime = 0.0, low = false }
         var slots = [Slot](repeating: Slot(), count: slotCount)
-        for sample in samples {
+        for (n, sample) in samples.enumerated() {
             let offset = sample.timestamp.timeIntervalSince(start)
             guard offset >= 0, offset < duration else { continue }
             let i = Int(offset / slotLength)
-            slots[i].sum += sample.percentage
-            slots[i].count += 1
-            slots[i].saverCount += sample.state == .saverOn ? 1 : 0
+            let gap = n + 1 < samples.count ? samples[n + 1].timestamp.timeIntervalSince(sample.timestamp) : .infinity
+            let time = min(max(gap, 1), sample.source == .live ? maxLiveTime : PmsetLogParser.slotLength)
+            slots[i].sum += sample.percentage * time
+            slots[i].time += time
+            slots[i].saverTime += sample.state == .saverOn ? time : 0
             slots[i].low = slots[i].low || sample.percentage <= lowLevel
         }
 
         var bars: [Bar] = []
-        for (i, slot) in slots.enumerated() where slot.count > 0 {
-            let level = min(max(slot.sum / Double(slot.count), 0), 100).rounded(.down)
+        for (i, slot) in slots.enumerated() where slot.time > 0 {
+            // The small addition keeps 28.999999999999996 from becoming 28.
+            let level = min(slot.sum / slot.time + 1e-6, 100).rounded(.down)
             if let previous = bars.last, (2...maxFilledSlots + 1).contains(i - previous.slot) {
                 let step = (level - previous.level) / Double(i - previous.slot)
                 let low = slot.low && previous.kind == .low
@@ -90,7 +100,7 @@ struct BatteryChart: Equatable {
             let kind: BarKind
             if slot.low { kind = .low }
             else if sleep.contains(where: { $0.start <= middle && middle < $0.end }) { kind = .sleep }
-            else if slot.saverCount * 2 > slot.count { kind = .saver }
+            else if slot.saverTime * 2 > slot.time { kind = .saver }
             else { kind = .normal }
             bars.append(Bar(slot: i, level: level, kind: kind))
         }
@@ -104,14 +114,13 @@ struct BatteryChart: Equatable {
         var intervals: [DateInterval] = []
         var begin: Date?
         var lastRise = start
-        func close(at end: Date) {
+        func close() {
             defer { begin = nil }
-            guard let begin, end > begin else { return }
-            // A gap this short is too narrow to see.
-            if let last = intervals.last, begin.timeIntervalSince(last.end) < maxTimePerPercent {
-                intervals[intervals.count - 1].end = end
+            guard let begin, lastRise > begin else { return }
+            if let last = intervals.last, begin.timeIntervalSince(last.end) < maxHiddenGap {
+                intervals[intervals.count - 1].end = lastRise
             } else {
-                intervals.append(DateInterval(start: begin, end: end))
+                intervals.append(DateInterval(start: begin, end: lastRise))
             }
         }
 
@@ -119,7 +128,7 @@ struct BatteryChart: Equatable {
         for sample in samples where sample.timestamp >= start {
             defer { previous = sample }
             guard sample.state == .charging else {
-                if let previous { close(at: previous.timestamp) }
+                close()
                 continue
             }
             if let previous, previous.state == .charging {
@@ -127,15 +136,15 @@ struct BatteryChart: Equatable {
                     if begin == nil { begin = previous.timestamp }
                     lastRise = sample.timestamp
                 } else if sample.timestamp.timeIntervalSince(lastRise) > maxTimePerPercent {
-                    close(at: lastRise)
+                    close()
                 }
             } else {
                 begin = sample.timestamp
                 lastRise = sample.timestamp
             }
-            if sample.percentage >= 100 { close(at: sample.timestamp) }
+            if sample.percentage >= 100 { close() }
         }
-        if let previous { close(at: previous.timestamp) }
+        close()
         return intervals
     }
 

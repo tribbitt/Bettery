@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let settings = Settings.shared
     private let history = BatteryHistory.shared
     private let monitor = SystemMonitor()
+    private let energyMonitor = EnergyMonitor()
     private let battery = BatteryManager()
     private let appState = AppState()
 
@@ -66,8 +67,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var colorPanelCloseObserver: NSObjectProtocol?
     private var powerModeObserver: NSObjectProtocol?
     private var powerSourceHook: CFRunLoopSource?
-    // guards applySaver so two ticks can't stack concurrent osascript
-    // admin dialogs while the first is still mid-flight
+    // True while Low-Power Mode or the sudoers rule changes, so that only one change runs
+    // and only one password dialog is open.
     private var isApplyingChange = false
     // no Party Mode chroma cycling when the screen is off cus no point
     private var screenAsleep = false
@@ -88,12 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // (set whenever something other than refreshIcon owns button.image).
     var lastIconKey: IconKey?
 
-    // eedge-triggered policy, only toggle on transitions. Level-triggered
-    // logic would revert the user's manual flips on the very next tick because
-    // the underlying conditions still hold.
-    private var prevHighLoad: Bool? = nil
-    private var prevBattHealthy: Bool? = nil
-    private var prevCharging: Bool? = nil
+    private var policy = SaverPolicy()
 
     // Fires the warning blink when low battery starts
     private var prevFillSlot: FillSlot?
@@ -104,12 +100,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var blinkPhase: Int = 0       // read by renderBlinkFrame (extension)
     private static let blinkPhases: Int = 6
     private static let blinkPhaseInterval: TimeInterval = 0.5
-
-    // boost (LPM off) on high load is instant, re-engage
-    // waits for 2 consecutive low-load ticks (~10s) so brief dips between
-    // sustained bursts don't rapidly toggle LPM.
-    private var lowLoadStreak: Int = 0
-    private static let lowLoadReadingsRequired: Int = 2
 
     // Auto-toggle timestamps within fluctuationWindow. Notifies once per wake
     // cycle when count crosses the threshold; reset on didWakeNotification.
@@ -126,7 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the first paint flashes the property defaults (100%, saverOff).
         let power = battery.readPowerSource()
         let pct = power.percentage ?? 100
-        let charging = power.isCharging
+        let charging = power.isCharging ?? false
         let saverOn = battery.isLowPowerModeEnabled()
         lastBatteryPct = pct
         lastBatteryState = charging ? .charging : saverOn ? .saverOn : .saverOff
@@ -134,15 +124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupStatusItem()
         setupColorPanelAccessory()
-        history.loadHistorical()
         observeWake()
         observePower()
         startLoop()
         refreshNotificationAuthStatus()
-        // Settling reconcile: lets IOKit + CPU/GPU samples stabilize before policy fires.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            self?.reconcileBehavior()
-        }
     }
 
     deinit {
@@ -164,8 +149,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         history.saveNow()
     }
 
-    // didWake: re-parse pmset so just-ended sleep intervals show up. 2.5s
-    // delay lets powerd flush the Wake event before we re-read the log.
     private func observeWake() {
         let nc = NSWorkspace.shared.notificationCenter
         wakeObserver = nc.addObserver(
@@ -179,9 +162,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.tick()
             // OS notification permission may have changed during sleep.
             self?.refreshNotificationAuthStatus()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                self?.history.loadHistorical()
-            }
+            // The log now has the sleep that just ended.
+            self?.history.needsLog = true
         }
         // Pause party animation while the display is off — no visible payoff.
         screenSleepObserver = nc.addObserver(
@@ -307,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings.$darkIcon.voidChanges(),
             settings.$enableFill.voidChanges(),
             settings.$enableSmiley.voidChanges(),
+            settings.$saverOnAtBatt.voidChanges(),
         ])
         .sink { [weak self] in self?.refreshIcon() }
         .store(in: &cancellables)
@@ -322,33 +305,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         .store(in: &cancellables)
 
-        // Reset edge-detection state when autoBoost re-enables so stale prevs
-        // don't make issues on first tick.
+        // Automatic mode starts the decision again when the user turns it on.
         settings.$autoBoost.dropFirst()
             .filter { $0 }
             .sink { [weak self] _ in
                 self?.monitor.resetCPU()
-                self?.prevHighLoad = nil
-                self?.prevBattHealthy = nil
-                self?.prevCharging = nil
-                self?.lowLoadStreak = 0
+                self?.policy = SaverPolicy()
             }
             .store(in: &cancellables)
-
-        // Threshold/policy changes → reconcileBehavior, debounced 400ms.
-        // Without debounce, dragging a slider from 50→90 fires ~40 pmset attempts.
-        Publishers.MergeMany([
-            settings.$autoBoost.voidChanges(),
-            settings.$saverOnWhileCharging.voidChanges(),
-            settings.$saverOnAtCPU.voidChanges(),
-            settings.$saverOffAtCPU.voidChanges(),
-            settings.$saverOnAtGPU.voidChanges(),
-            settings.$saverOffAtGPU.voidChanges(),
-            settings.$saverOnAtBatt.voidChanges(),
-        ])
-        .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
-        .sink { [weak self] in self?.reconcileBehavior() }
-        .store(in: &cancellables)
 
         // Re-check macOS notification permission when the user toggles the
         // Bettery notifications setting on — covers the case where they
@@ -552,7 +516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             state: appState,
             onQuit: { NSApp.terminate(nil) },
             onToggle: { [weak self] on in self?.manualToggle(on) },
-            onInstallSudoers: { [weak self] in self?.battery.installSudoersRule() ?? false }
+            onInstallSudoers: { [weak self] completion in
+                self?.runChange({ $0.installSudoersRule() }, completion: completion)
+            }
         )
         // .preferredContentSize lets the panel auto-resize as the SwiftUI tree changes.
         let hc = NSHostingController(rootView: root)
@@ -595,6 +561,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The panel's bindings are only fed while it is open — refresh them now
         // so the first frame is current rather than whatever the last close left.
         refreshPanelState()
+        // Only here, so that no row moves under the pointer while the menu is open.
+        appState.significantApps = energyMonitor.appsUsingSignificantEnergy()
+        history.loadLogIfNeeded()
 
         // OS permission may have changed since last check.
         refreshNotificationAuthStatus()
@@ -646,13 +615,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in self?.hidePanel() }
     }
 
-    // Menu-only state. Reading power source and sleep assertions costs an IOKit
-    // round trip plus an NSRunningApplication/icon lookup per holder, so it runs
-    // on open and on ticks while open — never while the panel is closed.
+    // Menu-only state, so it runs on open and on ticks while open — never while
+    // the panel is closed.
     private func refreshPanelState(saverOn: Bool? = nil, powerSourceName: String? = nil) {
         appState.saverOn = saverOn ?? battery.isLowPowerModeEnabled()
         appState.powerSource = powerSourceName ?? battery.powerSourceName()
-        appState.significantApps = AssertionsMonitor.appsUsingSignificantEnergy()
+        if appState.significantApps.contains(where: \.runningApp.isTerminated) {
+            appState.significantApps.removeAll(where: \.runningApp.isTerminated)
+        }
     }
 
     // `returningFocus` is false when the user has already chosen another app.
@@ -679,28 +649,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Sampling loop
 
     private func startLoop() {
-        _ = monitor.sampleCPU()
-        timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            self?.tick()
-        }
-        timer?.fire()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.tick() }
+        timer.tolerance = 0.5
+        // The default mode stops while a menu or a slider is in use.
+        RunLoop.main.add(timer, forMode: .common)
+        timer.fire()
+        self.timer = timer
     }
 
     private func tick() {
         let power = readPower()
         showPower(power)
         history.append(percentage: power.percentage, state: power.state)
+        energyMonitor.tick()
         // Skip CPU/GPU polling completely when auto-boost is off.
         if settings.autoBoost {
-            let cpu = monitor.sampleCPU()
-            let gpu = monitor.sampleGPU()
-            evaluatePolicy(cpu: cpu, gpu: gpu, batt: power.percentage, charging: power.charging, saverOn: power.saverOn)
+            evaluatePolicy(cpu: monitor.sampleCPU(), gpu: monitor.sampleGPU(), power: power)
         }
     }
 
-    // Hook handler. Display only: the policy stays on the tick, because its
-    // streak and CPU deltas count 5-sec intervals, and because a loose plug can
-    // drop AC for a second, which must not toggle Low-Power Mode twice.
+    // Hook handler. Display only: the policy stays on the tick, because it counts
+    // readings that are 5 seconds apart.
     private func powerDidChange() {
         // applySaver shows and records its own change when it finishes.
         guard !isApplyingChange else { return }
@@ -727,14 +696,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var state: BatteryState { charging ? .charging : saverOn ? .saverOn : .saverOff }
     }
 
-    private func readPower() -> PowerReading {
+    // `saverOn` is for a change that macOS may not report yet.
+    private func readPower(saverOn: Bool? = nil) -> PowerReading {
         // Single IOKit power-source snapshot for percentage, charging, and source name.
         let power = battery.readPowerSource()
         return PowerReading(
-            // Last-known fallback so a transient IOKit nil doesn't mask low-battery.
+            // A failed read keeps the last known values: it must not look like an unplug.
             percentage: power.percentage ?? lastBatteryPct,
-            charging: power.isCharging,
-            saverOn: battery.isLowPowerModeEnabled(),
+            charging: power.isCharging ?? (lastBatteryState == .charging),
+            saverOn: saverOn ?? battery.isLowPowerModeEnabled(),
             sourceName: power.powerSourceName
         )
     }
@@ -742,7 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPower(_ power: PowerReading) {
         // Only feed the panel's bindings while it can actually be seen. Each
         // @Published write invalidates the SwiftUI tree whether or not it is
-        // on screen, and the assertions scan below is pure menu-content work.
+        // on screen.
         if panel?.isVisible == true {
             refreshPanelState(saverOn: power.saverOn, powerSourceName: power.sourceName)
         }
@@ -768,88 +738,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshIcon()
     }
 
-    private func evaluatePolicy(cpu: Double, gpu: Double, batt: Double, charging: Bool, saverOn: Bool) {
-        // No stacking — one pending toggle is enough.
+    private func evaluatePolicy(cpu: Double?, gpu: Double, power: PowerReading) {
+        // The policy gives each change once, so do not ask while none can start.
         guard !isApplyingChange else { return }
-
-        let highLoad = cpu > settings.saverOffAtCPU || gpu > settings.saverOffAtGPU
-        let loadLow = cpu <= settings.saverOnAtCPU && gpu <= settings.saverOnAtGPU
-        let battHealthy = batt > settings.saverOnAtBatt
-        let wantsSaver = !charging || settings.saverOnWhileCharging
-
-        // Streak counts consecutive ticks where we're boosted AND would
-        // re-engage saver — non-qualifying ticks reset it. Drives the
-        // asymmetric debounce (boost-off immediate, boost-on delayed).
-        if !saverOn && loadLow && battHealthy && wantsSaver {
-            lowLoadStreak += 1
-        } else {
-            lowLoadStreak = 0
-        }
-
-        defer {
-            prevHighLoad = highLoad
-            prevBattHealthy = battHealthy
-            prevCharging = charging
-        }
-
-        // First tick has nothing to compare against.
-        guard let wasHighLoad = prevHighLoad,
-              let wasBattHealthy = prevBattHealthy,
-              let wasCharging = prevCharging else { return }
-
-        // Plugged in → apply saver-while-charging preference.
-        if !wasCharging && charging {
-            if settings.saverOnWhileCharging && !saverOn { applySaver(true); return }
-            if !settings.saverOnWhileCharging && saverOn { applySaver(false); return }
-        }
-        // Unplugged → saver on (skip if load is high; streak will catch up later).
-        if wasCharging && !charging && !saverOn && loadLow {
-            lowLoadStreak = 0
-            applySaver(true)
-            return
-        }
-        // Load rose past threshold → saver off (immediate; user wants perf now).
-        if !wasHighLoad && highLoad && battHealthy && saverOn {
-            applySaver(false)
-            return
-        }
-        // Debounced re-engage: load held low for N consecutive ticks.
-        if lowLoadStreak >= Self.lowLoadReadingsRequired && !saverOn {
-            lowLoadStreak = 0
-            applySaver(true)
-            return
-        }
-        // Battery dropped below threshold → saver on (urgent, no debounce).
-        if wasBattHealthy && !battHealthy && !saverOn {
-            applySaver(true)
-        }
+        let reading = SaverPolicy.Reading(cpu: cpu, gpu: gpu, battery: power.percentage,
+                                          onAdapter: power.charging, saverOn: power.saverOn)
+        let thresholds = SaverPolicy.Thresholds(saverOnAtCPU: settings.saverOnAtCPU,
+                                                saverOffAtCPU: settings.saverOffAtCPU,
+                                                saverOnAtGPU: settings.saverOnAtGPU,
+                                                saverOffAtGPU: settings.saverOffAtGPU,
+                                                saverOnAtBatt: settings.saverOnAtBatt,
+                                                saverOnWhileCharging: settings.saverOnWhileCharging)
+        if let saverOn = policy.decide(reading, thresholds) { applySaver(saverOn, source: .auto) }
     }
 
     // Distinguishes manual flips (skip notifications + fluctuation tracking).
     private enum ToggleSource { case auto, manual }
 
-    private func applySaver(_ on: Bool, source: ToggleSource = .auto) {
+    private func applySaver(_ on: Bool, source: ToggleSource) {
+        runChange({ $0.setLowPowerMode(on, mayPrompt: source == .manual) }) { [weak self] ok in
+            guard let self, ok else { return }
+            if source == .manual {
+                self.settings.autoBoost = false
+                self.cancelBlinkIfActive()
+            }
+            // Repaint now — don't wait up to 5s for the next tick.
+            let power = self.readPower(saverOn: on)
+            self.showPower(power)
+            self.history.append(percentage: power.percentage, state: power.state)
+            if source == .auto {
+                if self.settings.notificationsEnabled { Notifier.shared.notifyToggle(saverOn: on) }
+                self.recordAutoToggle()
+            }
+        }
+    }
+
+    // Off the main thread, and one at a time: fails at once while another change runs.
+    private func runChange(_ change: @escaping (BatteryManager) -> Bool, completion: @escaping (Bool) -> Void) {
+        guard !isApplyingChange else { return completion(false) }
         isApplyingChange = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            let ok = self.battery.setLowPowerMode(on)
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let ok = change(battery)
             DispatchQueue.main.async {
                 self.isApplyingChange = false
-                guard ok else { return }
-                self.appState.saverOn = on
-                // Repaint now — don't wait up to 5s for the next tick.
-                let charging = self.battery.isCharging()
-                self.lastBatteryState = charging ? .charging : on ? .saverOn : .saverOff
-                self.history.append(percentage: self.lastBatteryPct, state: self.lastBatteryState)
-                self.updateMenuBarTitle(percentage: self.lastBatteryPct)
-                self.syncPartyTimer()
-                self.refreshIcon()
-                if self.settings.notificationsEnabled, source == .auto {
-                    Notifier.shared.notifyToggle(saverOn: on)
-                }
-                if source == .auto {
-                    self.recordAutoToggle()
-                }
+                completion(ok)
             }
         }
     }
@@ -874,11 +806,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Notifier.shared.notifyFluctuation()
     }
 
-    // User-driven flip in our menu. Disables autoBoost (policy would undo it
-    // on the next tick) and cancels any active blink for instant feedback.
+    // The user's switch in the menu. If it works, it also turns automatic mode off.
     private func manualToggle(_ on: Bool) {
-        cancelBlinkIfActive()
-        settings.autoBoost = false
         applySaver(on, source: .manual)
     }
 
@@ -888,39 +817,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         blinkTimer?.invalidate()
         blinkTimer = nil
         blinkPhase = 0
-    }
-
-    // Re-evaluates intended state and repaints. Always repaints because
-    // threshold changes can shift the fill color even without flipping saver.
-    private func reconcileBehavior() {
-        if settings.autoBoost { reconcileSaverState() }
-        refreshIcon()
-    }
-
-    // Applies the autoBoost target state if it diverges from the live state.
-    private func reconcileSaverState() {
-        guard !isApplyingChange else { return }
-        let cpu = monitor.sampleCPU()
-        let gpu = monitor.sampleGPU()
-        // Last-known fallback so a transient IOKit nil doesn't mask low-battery.
-        let power = battery.readPowerSource()
-        let batt = power.percentage ?? lastBatteryPct
-        let charging = power.isCharging
-        let saverOn = battery.isLowPowerModeEnabled()
-
-        let highLoad = cpu > settings.saverOffAtCPU || gpu > settings.saverOffAtGPU
-        let battHealthy = batt > settings.saverOnAtBatt
-        let wantsSaver = !charging || settings.saverOnWhileCharging
-
-        let desired: Bool
-        if !battHealthy {
-            desired = true                  // low battery overrides everything
-        } else if highLoad && wantsSaver {
-            desired = false                 // high load — back off temporarily
-        } else {
-            desired = wantsSaver
-        }
-
-        if desired != saverOn { applySaver(desired) }
     }
 }

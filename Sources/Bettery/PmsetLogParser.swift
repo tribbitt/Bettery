@@ -7,15 +7,24 @@ struct SleepInterval: Codable, Equatable {
 }
 
 enum PmsetLogParser {
-    // 10-min bucketed samples + explicit Sleep→Wake intervals (DarkWake excluded).
-    static func parseLastHours(_ hours: Int) -> (samples: [BatterySample], sleepIntervals: [SleepInterval]) {
+    struct Log {
+        let samples: [BatterySample]            // one for each 10-minute slot with events
+        let sleepIntervals: [SleepInterval]     // DarkWake does not end one
+    }
+
+    static let slotLength: TimeInterval = 10 * 60
+
+    static func slot(_ date: Date) -> Int { Int(date.timeIntervalSince1970 / slotLength) }
+
+    // nil if the command fails or takes longer than `timeLimit` seconds.
+    static func readLog(since start: Date,
+                        command: [String] = ["/usr/bin/pmset", "-g", "log"],
+                        timeLimit: TimeInterval = 30) -> Log? {
         autoreleasepool {
-            let cutoff = Date().timeIntervalSince1970 - Double(hours) * 3600
-            let events = streamEvents(since: cutoff)
-            return (
-                bucketByTenMinutes(events),
-                sleepIntervals(from: events)
-            )
+            // The clock can have been set back since an event.
+            let window = start.timeIntervalSince1970...max(start, Date()).timeIntervalSince1970
+            guard let events = streamEvents(in: window, command: command, timeLimit: timeLimit) else { return nil }
+            return Log(samples: samples(from: events), sleepIntervals: sleepIntervals(from: events))
         }
     }
 
@@ -30,15 +39,24 @@ enum PmsetLogParser {
 
     // Streams `pmset -g log` in 64 KB chunks so the full multi-MB log is never
     // buffered in memory, and parses matching lines without regex or DateFormatter.
-    private static func streamEvents(since cutoffEpoch: TimeInterval) -> [RawEvent] {
+    private static func streamEvents(in window: ClosedRange<TimeInterval>, command: [String],
+                                     timeLimit: TimeInterval) -> [RawEvent]? {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-        task.arguments = ["-g", "log"]
+        task.executableURL = URL(fileURLWithPath: command[0])
+        task.arguments = Array(command.dropFirst())
         let pipe = Pipe()
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return [] }
+        do {
+            try task.run()
+        } catch {
+            logger.error("Cannot run \(command[0], privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
         try? pipe.fileHandleForWriting.close()
+        // Ending the process also ends the read loop below.
+        let limit = DispatchWorkItem { task.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeLimit, execute: limit)
 
         let fd = pipe.fileHandleForReading.fileDescriptor
         var chunk = [UInt8](repeating: 0, count: 65_536)
@@ -54,12 +72,12 @@ enum PmsetLogParser {
             var start = 0
             for i in 0..<n where chunk[i] == 0x0A { // '\n'
                 if lineBuf.isEmpty {
-                    if let ev = parseLine(chunk[start..<i], cutoffEpoch: cutoffEpoch) {
+                    if let ev = parseLine(chunk[start..<i], window: window) {
                         results.append(ev)
                     }
                 } else {
                     lineBuf.append(contentsOf: chunk[start..<i])
-                    if let ev = parseLine(lineBuf[...], cutoffEpoch: cutoffEpoch) {
+                    if let ev = parseLine(lineBuf[...], window: window) {
                         results.append(ev)
                     }
                     lineBuf.removeAll(keepingCapacity: true)
@@ -70,24 +88,29 @@ enum PmsetLogParser {
                 lineBuf.append(contentsOf: chunk[start..<n])
             }
         }
-        if !lineBuf.isEmpty, let ev = parseLine(lineBuf[...], cutoffEpoch: cutoffEpoch) {
+        if !lineBuf.isEmpty, let ev = parseLine(lineBuf[...], window: window) {
             results.append(ev)
         }
         task.waitUntilExit()
+        limit.cancel()
+        guard task.terminationReason == .exit, task.terminationStatus == 0 else {
+            logger.error("\(command[0], privacy: .public) failed or took too long")
+            return nil
+        }
         return results
     }
 
     // Parses lines of the form:
     //   2026-12-28 22:04:08 -0800 Assertions ... Using AC(Charge: 100)
     //   2026-12-28 22:04:08 -0800 Sleep      ... Using Batt (Charge:95)
-    private static func parseLine(_ bytes: ArraySlice<UInt8>, cutoffEpoch: TimeInterval) -> RawEvent? {
+    private static func parseLine(_ bytes: ArraySlice<UInt8>, window: ClosedRange<TimeInterval>) -> RawEvent? {
         // Must have at least the 25-byte timestamp + space + event + "Using ".
         guard bytes.count >= 40 else { return nil }
         // Fast pre-check before touching timestamp or String: look for "Using ".
         guard let usingIdx = findASCII("Using ", in: bytes) else { return nil }
 
         let base = bytes.startIndex
-        guard let epoch = parseTimestamp(bytes, at: base), epoch >= cutoffEpoch else { return nil }
+        guard let epoch = parseTimestamp(bytes, at: base), window.contains(epoch) else { return nil }
 
         // Event type is the first whitespace-delimited token after the 25-byte timestamp.
         var p = base + 25
@@ -124,12 +147,13 @@ enum PmsetLogParser {
         while d < end, bytes[d] == 0x20 { d += 1 }
         var pct = 0
         var digits = 0
-        while d < end, bytes[d] >= 0x30 && bytes[d] <= 0x39 {
+        // Stops above 100, so a damaged line cannot overflow the number.
+        while d < end, bytes[d] >= 0x30 && bytes[d] <= 0x39, pct <= 100 {
             pct = pct * 10 + Int(bytes[d] - 0x30)
             digits += 1
             d += 1
         }
-        guard digits > 0 else { return nil }
+        guard digits > 0, pct <= 100 else { return nil }
 
         let type = String(decoding: bytes[typeStart..<p], as: UTF8.self)
         return RawEvent(date: Date(timeIntervalSince1970: epoch), type: type,
@@ -193,11 +217,10 @@ enum PmsetLogParser {
     }
 
     // One averaged sample per 10-min slot.
-    private static func bucketByTenMinutes(_ raw: [RawEvent]) -> [BatterySample] {
-        let slotDuration: TimeInterval = 10 * 60
+    private static func samples(from raw: [RawEvent]) -> [BatterySample] {
         var buckets: [Int: (total: Double, count: Int, charging: Int)] = [:]
         for e in raw {
-            let slot = Int(e.date.timeIntervalSince1970 / slotDuration)
+            let slot = slot(e.date)
             var b = buckets[slot] ?? (0, 0, 0)
             b.total += e.percentage
             b.count += 1
@@ -207,7 +230,7 @@ enum PmsetLogParser {
         return buckets
             .sorted { $0.key < $1.key }
             .map { slot, b in
-                let date = Date(timeIntervalSince1970: Double(slot) * slotDuration)
+                let date = Date(timeIntervalSince1970: Double(slot) * slotLength)
                 let avg = b.total / Double(b.count)
                 let state: BatteryState = b.charging * 2 > b.count ? .charging : .saverOff
                 return BatterySample(timestamp: date, percentage: avg, state: state, source: .event)

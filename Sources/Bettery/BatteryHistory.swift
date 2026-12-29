@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 enum BatterySource: String, Codable {
-    case live    // 5-sec timer sample, taken while the app is running
+    case live    // sample taken while the app is running
     case event   // pmset log event, sparse — could be minutes or hours apart
 }
 
@@ -33,7 +33,7 @@ struct BatterySample: Codable, Equatable {
         // land on exact 600s boundaries, live samples never do. Overriding any
         // stored `source` lets the file self-heal from older buggy writes.
         let epoch = self.timestamp.timeIntervalSince1970
-        let onBoundary = epoch.truncatingRemainder(dividingBy: 600) < 0.001
+        let onBoundary = epoch.truncatingRemainder(dividingBy: PmsetLogParser.slotLength) < 0.001
         if onBoundary {
             self.source = .event
         } else if let s = try c.decodeIfPresent(BatterySource.self, forKey: .source) {
@@ -44,26 +44,33 @@ struct BatterySample: Codable, Equatable {
     }
 }
 
+// Main thread only. The samples are always in time order, without copies, from the last
+// 24 hours and never from the future. BatteryChart depends on this.
 final class BatteryHistory: ObservableObject {
-    static let shared = BatteryHistory()
+    static let shared = BatteryHistory(storeURL: defaultStoreURL())
 
     @Published private(set) var samples: [BatterySample] = []
     @Published private(set) var sleepIntervals: [SleepInterval] = []
 
-    private let windowDuration: TimeInterval = 24 * 3600
-    private let queue = DispatchQueue(label: "bettery.history", qos: .utility)
+    // The log has the times when the Mac was asleep, and only the graph needs them.
+    var needsLog = true
 
-    // Full 5-second detail is kept only for the last hour; older samples are
-    // thinned to ~1/min by compact(). At 5-sec sampling a full day is 17,280
-    // samples (~1.4 MB of JSON re-encoded and rewritten every minute), while one
-    // bar of the graph covers 30 minutes. The graph cannot show finer detail.
-    private let detailDuration: TimeInterval = 3600
+    private static let windowDuration: TimeInterval = 24 * 3600
+    // An unchanged level is saved once a minute, which is enough for the graph.
+    private static let sampleInterval: TimeInterval = 60
+    // 5 minutes of 5-second ticks.
+    private static let appendsPerSave = 60
 
-    // Save every 12 ticks ≈ once a minute. Bounds data loss at ~1 min.
+    private let storeURL: URL?
+    private let saveQueue = DispatchQueue(label: "bettery.history", qos: .utility)
     private var appendsSinceSave = 0
-    private let saveEveryNAppends = 12
 
-    private let storeURL: URL? = {
+    init(storeURL: URL?) {
+        self.storeURL = storeURL
+        loadFromDisk()
+    }
+
+    private static func defaultStoreURL() -> URL? {
         guard let appSupport = FileManager.default.urls(
                 for: .applicationSupportDirectory, in: .userDomainMask).first
         else { return nil }
@@ -76,132 +83,98 @@ final class BatteryHistory: ObservableObject {
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("history.json")
-    }()
-
-    private init() {
-        loadFromDisk()
     }
 
-    // Synchronous so the graph has data on first render (~17k samples decode in <100ms).
+    // Synchronous so the graph has data on first render.
     private func loadFromDisk() {
-        autoreleasepool {
-            guard let url = storeURL,
-                  let data = try? Data(contentsOf: url),
-                  let decoded = try? JSONDecoder().decode([BatterySample].self, from: data) else { return }
-            let cutoff = Date().addingTimeInterval(-windowDuration)
-            samples = decoded.filter { $0.timestamp >= cutoff }
-                            .sorted { $0.timestamp < $1.timestamp }
-            // Shrinks a pre-compaction file (~17k samples) on first launch.
-            compact()
+        guard let storeURL, let data = try? Data(contentsOf: storeURL) else { return }
+        do {
+            samples = Self.cleaned(try JSONDecoder().decode([BatterySample].self, from: data), now: Date())
+        } catch {
+            logger.error("Cannot read the history file: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    // Backfills sleep-window coverage from pmset log (5-sec timer doesn't fire while asleep).
-    func loadHistorical() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            let hours = Int(self.windowDuration / 3600)
-            let parsed = PmsetLogParser.parseLastHours(hours)
-            DispatchQueue.main.async {
-                let cutoff = Date().addingTimeInterval(-self.windowDuration)
-                // Dedup by 1-min bucket — live samples have fractional seconds
-                // so a whole-second key would never collide with pmset events.
-                let liveMinutes = Set(self.samples
-                    .filter { $0.source == .live }
-                    .map { Int($0.timestamp.timeIntervalSince1970 / 60) })
-                let additions = parsed.samples.filter { s in
-                    s.timestamp >= cutoff &&
-                    !liveMinutes.contains(Int(s.timestamp.timeIntervalSince1970 / 60))
-                }
-                self.samples = (self.samples + additions)
-                    .filter { $0.timestamp >= cutoff }
-                    .sorted { $0.timestamp < $1.timestamp }
-                self.sleepIntervals = parsed.sleepIntervals.filter { $0.end >= cutoff }
-                self.compact()
-                self.scheduleSave()
+    // MARK: - Rules for samples
+
+    static func cleaned(_ samples: [BatterySample], now: Date) -> [BatterySample] {
+        let window = now.addingTimeInterval(-windowDuration)...now
+        var kept: [BatterySample] = []
+        for sample in samples.filter({ window.contains($0.timestamp) && (0...100).contains($0.percentage) })
+            .sorted(by: { $0.timestamp < $1.timestamp }) {
+            if let last = kept.last, addsNothing(sample, after: last) { continue }
+            kept.append(sample)
+        }
+        return kept
+    }
+
+    private static func addsNothing(_ sample: BatterySample, after last: BatterySample) -> Bool {
+        let age = sample.timestamp.timeIntervalSince(last.timestamp)
+        return age == 0
+            || age < sampleInterval && sample.state == last.state && sample.percentage == last.percentage
+    }
+
+    // MARK: - New samples
+
+    func append(percentage: Double, state: BatteryState, now: Date = Date()) {
+        // The clock was set back.
+        while let last = samples.last, last.timestamp > now { samples.removeLast() }
+
+        let sample = BatterySample(timestamp: now, percentage: percentage, state: state, source: .live)
+        if (0...100).contains(percentage), samples.last.map({ !Self.addsNothing(sample, after: $0) }) ?? true {
+            samples.append(sample)
+            // In time order, so everything expired sits at the front.
+            let cutoff = now.addingTimeInterval(-Self.windowDuration)
+            if let firstFresh = samples.firstIndex(where: { $0.timestamp >= cutoff }), firstFresh > 0 {
+                samples.removeFirst(firstFresh)
             }
-        }
-    }
-
-    // Main-thread only (timer callback).
-    func append(percentage: Double, state: BatteryState) {
-        let now = Date()
-        samples.append(BatterySample(timestamp: now, percentage: percentage, state: state, source: .live))
-
-        // Samples are append-ordered, so everything expired sits at the front.
-        // firstIndex returns 0 the moment nothing has expired, which is the
-        // common case — unlike removeAll, which rescans all 24 h every tick.
-        let cutoff = now.addingTimeInterval(-windowDuration)
-        if let firstFresh = samples.firstIndex(where: { $0.timestamp >= cutoff }), firstFresh > 0 {
-            samples.removeFirst(firstFresh)
         }
 
         appendsSinceSave += 1
-        if appendsSinceSave >= saveEveryNAppends {
+        if appendsSinceSave >= Self.appendsPerSave {
             appendsSinceSave = 0
-            compact()
-            scheduleSave()
+            let snapshot = samples
+            saveQueue.async { [weak self] in self?.write(snapshot) }
         }
     }
 
-    // Thins samples older than detailDuration to roughly one per minute.
-    // Runs with the once-a-minute save, not on every append.
-    private func compact() {
-        let detailFrom = Date().addingTimeInterval(-detailDuration)
-        var out: [BatterySample] = []
-        out.reserveCapacity(samples.count)
-        var lastMinute = Int.min
-        var lastState: BatteryState?
-
-        for s in samples {
-            // Recent detail and pmset events survive verbatim — pmset samples are
-            // already 10 min apart.
-            if s.timestamp >= detailFrom || s.source == .event {
-                out.append(s)
-                lastMinute = Int(s.timestamp.timeIntervalSince1970 / 60)
-                lastState = s.state
-                continue
+    // Adds the time when the app was not running or the Mac was asleep. Called when the menu
+    // opens: `pmset -g log` takes more than a second of CPU time.
+    func loadLogIfNeeded() {
+        guard needsLog else { return }
+        needsLog = false
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let log = PmsetLogParser.readLog(since: Date().addingTimeInterval(-Self.windowDuration))
+            DispatchQueue.main.async {
+                if let log { self?.merge(log) } else { self?.needsLog = true }
             }
-            let minute = Int(s.timestamp.timeIntervalSince1970 / 60)
-            // One per minute, plus every state change so the graph's charging
-            // marks keep their exact times.
-            guard minute != lastMinute || s.state != lastState else { continue }
-            // GOTCHA: keep the sample's ORIGINAL timestamp, never a synthesized
-            // bucket boundary. BatterySample.init(from:) re-derives `source`
-            // from the timestamp and tags anything on a 600-sec boundary as a
-            // pmset event, so a rounded timestamp would silently mislabel a
-            // live sample as macOS history.
-            out.append(s)
-            lastMinute = minute
-            lastState = s.state
         }
-        if out.count != samples.count { samples = out }
     }
 
-    // Sync save for shutdown — captures the partial minute since last throttled write.
+    func merge(_ log: PmsetLogParser.Log, now: Date = Date()) {
+        // The log has all events of the window, so they replace the ones read before. An event
+        // stands for 10 minutes, and is not used if there is a live sample in them.
+        let live = samples.filter { $0.source == .live }
+        let liveSlots = Set(live.map { PmsetLogParser.slot($0.timestamp) })
+        let events = log.samples.filter { !liveSlots.contains(PmsetLogParser.slot($0.timestamp)) }
+        samples = Self.cleaned(live + events, now: now)
+        sleepIntervals = log.sleepIntervals
+    }
+
+    // MARK: - Saving
+
+    // For quit. Waits for a save that is still running, which would put back older samples.
     func saveNow() {
-        guard let url = storeURL else { return }
         let snapshot = samples
-        do {
-            let data = try JSONEncoder().encode(snapshot)
-            try data.write(to: url, options: .atomic)
-        } catch {
-            NSLog("Bettery: history saveNow failed: \(error)")
-        }
+        saveQueue.sync { write(snapshot) }
     }
 
-    private func scheduleSave() {
-        let snapshot = samples
-        queue.async { [weak self] in
-            autoreleasepool {
-                guard let self, let url = self.storeURL else { return }
-                do {
-                    let data = try JSONEncoder().encode(snapshot)
-                    try data.write(to: url, options: .atomic)
-                } catch {
-                    NSLog("Bettery: history save failed: \(error)")
-                }
-            }
+    private func write(_ samples: [BatterySample]) {
+        guard let storeURL else { return }
+        do {
+            try JSONEncoder().encode(samples).write(to: storeURL, options: .atomic)
+        } catch {
+            logger.error("Cannot save the history file: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

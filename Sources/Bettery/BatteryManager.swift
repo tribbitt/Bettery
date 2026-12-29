@@ -9,7 +9,7 @@ enum BatteryState: String, Codable {
 
 struct PowerSourceSnapshot {
     let percentage: Double?
-    let isCharging: Bool
+    let isCharging: Bool?       // nil: the read failed
     let powerSourceName: String
 }
 
@@ -19,11 +19,11 @@ final class BatteryManager {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
         else {
-            return PowerSourceSnapshot(percentage: nil, isCharging: false, powerSourceName: "Unknown")
+            return PowerSourceSnapshot(percentage: nil, isCharging: nil, powerSourceName: "Unknown")
         }
 
         var percentage: Double?
-        var isCharging = false
+        var isCharging: Bool?
         var sourceName: String?
 
         for src in sources {
@@ -33,10 +33,10 @@ final class BatteryManager {
             if percentage == nil,
                let cap = desc[kIOPSCurrentCapacityKey] as? Int,
                let maxCap = desc[kIOPSMaxCapacityKey] as? Int, maxCap > 0 {
-                percentage = Double(cap) / Double(maxCap) * 100.0
+                percentage = Self.percentage(cap, of: maxCap)
             }
             if let state = desc[kIOPSPowerSourceStateKey] as? String {
-                if state == kIOPSACPowerValue { isCharging = true }
+                isCharging = isCharging == true || state == kIOPSACPowerValue
                 if sourceName == nil {
                     switch state {
                     case kIOPSACPowerValue:      sourceName = "AC Power"
@@ -50,8 +50,11 @@ final class BatteryManager {
         return PowerSourceSnapshot(percentage: percentage, isCharging: isCharging, powerSourceName: sourceName ?? "Unknown")
     }
 
-    func batteryPercentage() -> Double? { readPowerSource().percentage }
-    func isCharging() -> Bool { readPowerSource().isCharging }
+    // Multiplies first: 29 / 100 * 100 is 28.999999999999996, and the graph rounds down.
+    static func percentage(_ capacity: Int, of maxCapacity: Int) -> Double {
+        Double(capacity) * 100 / Double(maxCapacity)
+    }
+
     func powerSourceName() -> String { readPowerSource().powerSourceName }
 
     // Direct property read — forking pmset every 5s used to burn ~1.7% CPU.
@@ -59,78 +62,103 @@ final class BatteryManager {
         ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
-    static let sudoersFilePath = "/etc/sudoers.d/bettery-pmset"
+    // MARK: - Low-Power Mode
 
+    // Waits for the result, so never call it on the main thread. `mayPrompt` is only for a
+    // click by the user: an automatic change must not open a password dialog.
+    func setLowPowerMode(_ enabled: Bool, mayPrompt: Bool) -> Bool {
+        let command = Self.pmsetCommand(enabled)
+        if Self.run("/usr/bin/sudo", ["-n"] + command) { return true }
+        guard mayPrompt else {
+            logger.error("Low-Power Mode did not change: sudo needs a password")
+            return false
+        }
+        return Self.runAsAdministrator(command.joined(separator: " "),
+                                       prompt: "Bettery wants to turn Low-Power Mode \(enabled ? "on" : "off").")
+    }
+
+    private static func pmsetCommand(_ enabled: Bool) -> [String] {
+        ["/usr/bin/pmset", "-a", "lowpowermode", enabled ? "1" : "0"]
+    }
+
+    // MARK: - Sudoers rule
+
+    static let sudoersPath = "/etc/sudoers.d/bettery-low-power"
+    // They allow every pmset command.
+    static let oldSudoersPaths = ["/etc/sudoers.d/bettery-pmset", "/etc/sudoers.d/betterysaver-pmset"]
+
+    // False while an old rule is there, so that the menu offers to replace it.
     static func sudoersInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: sudoersFilePath)
+        let exists = FileManager.default.fileExists(atPath:)
+        return exists(sudoersPath) && !oldSudoersPaths.contains(where: exists)
     }
 
-    // One-time admin prompt installs a NOPASSWD rule; subsequent toggles are silent.
-    @discardableResult
+    // Asks for the password once. Waits like setLowPowerMode.
     func installSudoersRule() -> Bool {
-        let username = NSUserName()
-        // Shell-safe identifier only.
-        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-."))
-        guard !username.isEmpty,
-              username.unicodeScalars.allSatisfy({ safe.contains($0) }) else { return false }
-
-        let line = "\(username) ALL=(ALL) NOPASSWD: /usr/bin/pmset\n"
-
-        // GOTCHA: stage in a temp file so the AppleScript shell string stays
-        // quote-free — embedding `"..."` inside `do shell script "..."` breaks
-        // AppleScript string interpolation and silently produces a no-op.
-        let tmpPath = "/tmp/bettery-sudoers-rule"
-        do {
-            try line.write(toFile: tmpPath, atomically: true, encoding: .utf8)
-        } catch {
-            NSLog("Bettery: writing temp sudoers file failed: \(error)")
+        guard let script = Self.installScript(username: NSUserName()) else {
+            logger.error("Cannot write a sudoers rule for this username")
             return false
         }
-        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
-
-        // visudo -cf validates before install — a malformed rule never reaches sudoers.d.
-        let shell = "/usr/sbin/visudo -cf \(tmpPath) >/dev/null && /usr/bin/install -m 0440 -o root -g wheel \(tmpPath) \(Self.sudoersFilePath)"
-        let script = "do shell script \"\(shell)\" with administrator privileges"
-        var err: NSDictionary?
-        guard let s = NSAppleScript(source: script) else { return false }
-        s.executeAndReturnError(&err)
-        if let err = err {
-            NSLog("Bettery: installSudoersRule failed: \(err)")
-            return false
-        }
-        return Self.sudoersInstalled()
+        return Self.runAsAdministrator(script, prompt: "Bettery wants to switch Low-Power Mode without asking for your password.")
+            && Self.sudoersInstalled()
     }
 
-    // sudo -n first (silent if sudoers installed); osascript fallback prompts.
-    @discardableResult
-    func setLowPowerMode(_ enabled: Bool) -> Bool {
-        let value = enabled ? "1" : "0"
-        if trySudoPmset(value: value) { return true }
-        return tryOsascriptPmset(value: value)
+    // SECURITY: root makes, checks and installs the rule. A file made by the user could be
+    // changed by any of the user's processes while the password dialog is open. The user cannot
+    // replace a file of root in /tmp either, which mktemp without a path does not promise.
+    static func installScript(username: String) -> String? {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")
+        guard !username.isEmpty, username != "ALL", !username.hasPrefix("-"),
+              username.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
+
+        let commands = [false, true].map { pmsetCommand($0).joined(separator: " ") }
+        let rule = "\(username) ALL=(root) NOPASSWD: \(commands.joined(separator: ", "))"
+        return [
+            "rule=$(/usr/bin/mktemp /tmp/bettery-rule.XXXXXX)",
+            "trap '/bin/rm -f \"$rule\"' EXIT",
+            "echo \(shellLiteral(rule)) > \"$rule\"",
+            "/usr/sbin/visudo -cf \"$rule\" > /dev/null",
+            "/usr/bin/install -m 0440 -o root -g wheel \"$rule\" \(shellLiteral(sudoersPath))",
+            "/bin/rm -f \(oldSudoersPaths.map(shellLiteral).joined(separator: " "))",
+        ].joined(separator: " && ")
     }
 
-    private func trySudoPmset(value: String) -> Bool {
+    // MARK: - Processes
+
+    // Not NSAppleScript: it works only on the main thread, and would block it while the
+    // dialog is open. The dialog of osascript shows the prompt, which names Bettery.
+    private static func runAsAdministrator(_ script: String, prompt: String) -> Bool {
+        run("/usr/bin/osascript", ["-e", administratorScript(script, prompt: prompt)])
+    }
+
+    static func administratorScript(_ script: String, prompt: String) -> String {
+        "do shell script \(appleScriptLiteral(script)) with prompt \(appleScriptLiteral(prompt)) with administrator privileges"
+    }
+
+    private static func run(_ path: String, _ arguments: [String]) -> Bool {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        task.arguments  = ["-n", "/usr/bin/pmset", "-a", "lowpowermode", value]
+        task.executableURL = URL(fileURLWithPath: path)
+        task.arguments = arguments
         task.standardOutput = FileHandle.nullDevice
-        task.standardError  = FileHandle.nullDevice
-        do { try task.run() } catch { return false }
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+        } catch {
+            logger.error("Cannot run \(path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
         task.waitUntilExit()
         return task.terminationStatus == 0
     }
 
-    private func tryOsascriptPmset(value: String) -> Bool {
-        let script = "do shell script \"/usr/bin/pmset -a lowpowermode \(value)\" with administrator privileges"
-        var error: NSDictionary?
-        if let scriptObj = NSAppleScript(source: script) {
-            scriptObj.executeAndReturnError(&error)
-            if let error = error {
-                NSLog("Bettery: pmset failed: \(error)")
-                return false
-            }
-            return true
-        }
-        return false
+    static func shellLiteral(_ string: String) -> String {
+        "'" + string.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func appleScriptLiteral(_ string: String) -> String {
+        let escaped = string
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
     }
 }

@@ -414,7 +414,7 @@ struct MainMenuView: View {
     @ObservedObject var state: AppState
     var onQuit: () -> Void
     var onToggle: (Bool) -> Void
-    var onInstallSudoers: () -> Bool = { false }
+    var onInstallSudoers: (@escaping (Bool) -> Void) -> Void = { $0(false) }
 
     @State private var showOptions = false
     @State private var sudoersInstalled: Bool = BatteryManager.sudoersInstalled()
@@ -432,7 +432,7 @@ struct MainMenuView: View {
             // Prominent setup banner — without sudoers, every toggle prompts for password.
             if !sudoersInstalled {
                 Button {
-                    if onInstallSudoers() { sudoersInstalled = true }
+                    onInstallSudoers { if $0 { sudoersInstalled = true } }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "lock.open")
@@ -477,7 +477,7 @@ struct MainMenuView: View {
                     Text("Apps Using Significant Energy")
                         .font(settings.font(size: 11, weight: .medium))
                         .foregroundColor(.secondary)
-                    ForEach(state.significantApps, id: \.pid) { app in
+                    ForEach(state.significantApps, id: \.runningApp) { app in
                         HStack(spacing: 8) {
                             if let icon = app.icon {
                                 Image(nsImage: icon)
@@ -595,10 +595,7 @@ struct MainMenuView: View {
     // Graceful Apple Event quit; falls back to surfacing Activity Monitor
     // (no public API to pre-select a PID there).
     private func closeOrReveal(_ app: EnergyApp) {
-        if let running = NSRunningApplication(processIdentifier: app.pid),
-           running.terminate() {
-            return
-        }
+        if app.runningApp.terminate() { return }
         let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
         NSWorkspace.shared.openApplication(at: url,
                                             configuration: NSWorkspace.OpenConfiguration(),

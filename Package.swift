@@ -17,6 +17,11 @@ let package = Package(
                 .copy("Resources/betterywhiteangryuwuicon.png"),
                 .copy("Resources/betterywhiteangryicon.png")
             ]
+        ),
+        .testTarget(
+            name: "BetteryTests",
+            dependencies: ["Bettery"],
+            path: "Tests/BetteryTests"
         )
     ]
 )

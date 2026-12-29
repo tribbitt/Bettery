@@ -26,8 +26,9 @@ if [ ! -x "$BUILD_DIR/$BINARY" ]; then
 fi
 # Fail loudly rather than silently packaging a stale artifact. An unchanged
 # mtime is fine (SwiftPM skips relinking when nothing changed) — what is never
-# fine is output older than the sources it was built from.
-STALE="$(find Sources Package.swift -type f -newer "$BUILD_DIR/$BINARY" -print -quit)"
+# fine is output older than the code it was built from. SwiftPM copies the PNGs
+# without relinking, so only Swift files count.
+STALE="$(find Sources Package.swift -name '*.swift' -newer "$BUILD_DIR/$BINARY" -print -quit)"
 if [ -n "$STALE" ]; then
     echo "error: $BUILD_DIR/$BINARY is older than $STALE — stale build output" >&2
     exit 1

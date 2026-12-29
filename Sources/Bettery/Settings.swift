@@ -47,7 +47,7 @@ final class Settings: ObservableObject {
 
     // MARK: - Defaults
 
-    // 10-point hysteresis (75/85) cushions edge-triggered policy from waver.
+    // The gap between the pairs keeps a load near one of them from switching back and forth.
     static let defaultCPUOn: Double = 75
     static let defaultGPUOn: Double = 75
     static let defaultCPUOff: Double = 85
@@ -267,6 +267,11 @@ final class Settings: ObservableObject {
         saverOffAtGPU        = Self.defaultGPUOff
         saverOnAtBatt        = Self.defaultBattOn
         saverOnWhileCharging = Self.defaultSaverWhileCharging
+        autoBoost            = Self.defaultAutoBoost
+        notificationsEnabled = Self.defaultNotificationsEnabled
+        showPercentage       = Self.defaultShowPercentage
+        enableSmiley         = Self.defaultEnableSmiley
+        warningBlinkEnabled  = Self.defaultWarningBlink
         restoreDefaultColors()
     }
 

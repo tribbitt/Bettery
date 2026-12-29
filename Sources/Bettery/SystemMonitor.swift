@@ -5,6 +5,8 @@ import Darwin
 final class SystemMonitor {
     private static let perfStatsKey = "PerformanceStatistics" as CFString
 
+    // Each mach_host_self() call adds a reference that nobody releases.
+    private let host = mach_host_self()
     private var prevCPUTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
     // Cache IOAccelerator service handles so sampleGPU() avoids re-matching every tick.
     private var gpuServices: [io_service_t] = []
@@ -18,15 +20,16 @@ final class SystemMonitor {
         prevCPUTicks = nil
     }
 
-    func sampleCPU() -> Double {
+    // Mean load since the previous call; nil for the first call, and after resetCPU().
+    func sampleCPU() -> Double? {
         var cpuLoadInfo = host_cpu_load_info()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info>.size / MemoryLayout<integer_t>.size)
         let result: kern_return_t = withUnsafeMutablePointer(to: &cpuLoadInfo) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { reboundPtr in
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, reboundPtr, &count)
+                host_statistics(host, HOST_CPU_LOAD_INFO, reboundPtr, &count)
             }
         }
-        guard result == KERN_SUCCESS else { return 0 }
+        guard result == KERN_SUCCESS else { return nil }
 
         let user = cpuLoadInfo.cpu_ticks.0
         let system = cpuLoadInfo.cpu_ticks.1
@@ -35,13 +38,13 @@ final class SystemMonitor {
 
         defer { prevCPUTicks = (user, system, idle, nice) }
 
-        guard let prev = prevCPUTicks else { return 0 }
+        guard let prev = prevCPUTicks else { return nil }
         let dUser = Double(user &- prev.user)
         let dSystem = Double(system &- prev.system)
         let dIdle = Double(idle &- prev.idle)
         let dNice = Double(nice &- prev.nice)
         let total = dUser + dSystem + dIdle + dNice
-        guard total > 0 else { return 0 }
+        guard total > 0 else { return nil }
         return ((dUser + dSystem + dNice) / total) * 100.0
     }
 

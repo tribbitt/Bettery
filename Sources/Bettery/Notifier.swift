@@ -4,15 +4,18 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
 
+    // current() throws outside an app bundle, such as in .build/debug/Bettery.
+    private let center = Bundle.main.bundleURL.pathExtension == "app" ? UNUserNotificationCenter.current() : nil
+
     private override init() {
         super.init()
         // GOTCHA: delegate must be set before any notification arrives, else
         // LSUIElement's "active-enough" state silently suppresses the banner.
-        UNUserNotificationCenter.current().delegate = self
+        center?.delegate = self
     }
 
     func requestAuthorization() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+        center?.requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error = error {
                 NSLog("Bettery: notification auth error: \(error)")
             }
@@ -23,7 +26,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     // Used to surface an in-app banner when the OS has Bettery blocked —
     // otherwise notifyToggle/notifyFluctuation fail silently. Completes on main.
     func checkAuthorizationStatus(completion: @escaping (UNAuthorizationStatus) -> Void) {
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
+        center?.getNotificationSettings { settings in
             DispatchQueue.main.async {
                 completion(settings.authorizationStatus)
             }
@@ -41,7 +44,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request) { error in
+        center?.add(request) { error in
             if let error = error {
                 NSLog("Bettery: notification add failed: \(error)")
             }
@@ -59,7 +62,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request) { error in
+        center?.add(request) { error in
             if let error = error {
                 NSLog("Bettery: fluctuation notification failed: \(error)")
             }
