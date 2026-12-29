@@ -278,10 +278,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Status item
 
-    // The size of the menu-bar text, which the user can change in System Settings. Digits of
-    // equal width, so that the other menu-bar icons do not move when the percentage changes.
+    // Smaller than the clock: at the same size it looks too large beside the battery, where
+    // Apple's own digits are 10 pt. Digits of equal width, so that the other menu-bar icons do
+    // not move when the percentage changes.
     private static var titleFont: NSFont {
-        .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
+        .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize - 2, weight: .medium)
     }
 
     private func setupStatusItem() {
