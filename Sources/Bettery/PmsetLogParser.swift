@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct SleepInterval: Codable, Equatable {
@@ -8,13 +9,14 @@ struct SleepInterval: Codable, Equatable {
 enum PmsetLogParser {
     // 10-min bucketed samples + explicit Sleep→Wake intervals (DarkWake excluded).
     static func parseLastHours(_ hours: Int) -> (samples: [BatterySample], sleepIntervals: [SleepInterval]) {
-        guard let output = runPmsetLog() else { return ([], []) }
-        let cutoff = Date().addingTimeInterval(-Double(hours) * 3600)
-        let events = extractEvents(from: output, cutoff: cutoff)
-        return (
-            bucketByTenMinutes(events),
-            sleepIntervals(from: events)
-        )
+        autoreleasepool {
+            let cutoff = Date().timeIntervalSince1970 - Double(hours) * 3600
+            let events = streamEvents(since: cutoff)
+            return (
+                bucketByTenMinutes(events),
+                sleepIntervals(from: events)
+            )
+        }
     }
 
     // MARK: - Private
@@ -26,58 +28,168 @@ enum PmsetLogParser {
         let charging: Bool
     }
 
-    private static func runPmsetLog() -> String? {
+    // Streams `pmset -g log` in 64 KB chunks so the full multi-MB log is never
+    // buffered in memory, and parses matching lines without regex or DateFormatter.
+    private static func streamEvents(since cutoffEpoch: TimeInterval) -> [RawEvent] {
         let task = Process()
-        task.launchPath = "/bin/bash"
-        // tail 5000: enough headroom for 24h of Sleep/Wake boundaries.
-        task.arguments = ["-c", "pmset -g log 2>/dev/null | grep -E 'Using (AC|Batt|BATT)' | tail -n 5000"]
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        task.arguments = ["-g", "log"]
         let pipe = Pipe()
         task.standardOutput = pipe
-        task.standardError = Pipe()
-        do { try task.run() } catch { return nil }
-        // GOTCHA: read before waitUntilExit — a full pipe blocks the child.
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return [] }
+        try? pipe.fileHandleForWriting.close()
+
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        var lineBuf: [UInt8] = []
+        lineBuf.reserveCapacity(512)
+        var results: [RawEvent] = []
+
+        while true {
+            let n = read(fd, &chunk, chunk.count)
+            if n < 0, errno == EINTR { continue }
+            guard n > 0 else { break }
+
+            var start = 0
+            for i in 0..<n where chunk[i] == 0x0A { // '\n'
+                if lineBuf.isEmpty {
+                    if let ev = parseLine(chunk[start..<i], cutoffEpoch: cutoffEpoch) {
+                        results.append(ev)
+                    }
+                } else {
+                    lineBuf.append(contentsOf: chunk[start..<i])
+                    if let ev = parseLine(lineBuf[...], cutoffEpoch: cutoffEpoch) {
+                        results.append(ev)
+                    }
+                    lineBuf.removeAll(keepingCapacity: true)
+                }
+                start = i + 1
+            }
+            if start < n {
+                lineBuf.append(contentsOf: chunk[start..<n])
+            }
+        }
+        if !lineBuf.isEmpty, let ev = parseLine(lineBuf[...], cutoffEpoch: cutoffEpoch) {
+            results.append(ev)
+        }
         task.waitUntilExit()
-        return String(data: data, encoding: .utf8)
+        return results
     }
 
-    // Groups: 1=timestamp, 2=event type, 3=AC/Batt, 4=charge %.
-    private static let linePattern: NSRegularExpression? = {
-        try? NSRegularExpression(
-            pattern: #"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4})\s+(\S+).*?Using (AC|Batt|BATT)\s*[\( ]?Charge:\s*(\d+)"#,
-            options: []
-        )
-    }()
+    // Parses lines of the form:
+    //   2026-12-28 22:04:08 -0800 Assertions ... Using AC(Charge: 100)
+    //   2026-12-28 22:04:08 -0800 Sleep      ... Using Batt (Charge:95)
+    private static func parseLine(_ bytes: ArraySlice<UInt8>, cutoffEpoch: TimeInterval) -> RawEvent? {
+        // Must have at least the 25-byte timestamp + space + event + "Using ".
+        guard bytes.count >= 40 else { return nil }
+        // Fast pre-check before touching timestamp or String: look for "Using ".
+        guard let usingIdx = findASCII("Using ", in: bytes) else { return nil }
 
-    private static let formatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
-        f.locale = Locale(identifier: "en_US_POSIX")
-        return f
-    }()
+        let base = bytes.startIndex
+        guard let epoch = parseTimestamp(bytes, at: base), epoch >= cutoffEpoch else { return nil }
 
-    private static func extractEvents(from output: String, cutoff: Date) -> [RawEvent] {
-        guard let pattern = linePattern else { return [] }
-        var results: [RawEvent] = []
-        output.enumerateLines { line, _ in
-            let nsLine = line as NSString
-            let range = NSRange(location: 0, length: nsLine.length)
-            guard let match = pattern.firstMatch(in: line, range: range),
-                  match.numberOfRanges >= 5,
-                  let tsRange   = Range(match.range(at: 1), in: line),
-                  let typeRange = Range(match.range(at: 2), in: line),
-                  let srcRange  = Range(match.range(at: 3), in: line),
-                  let pctRange  = Range(match.range(at: 4), in: line) else { return }
-            let tsStr  = String(line[tsRange])
-            let type   = String(line[typeRange])
-            let src    = String(line[srcRange]).uppercased()
-            let pctStr = String(line[pctRange])
-            guard let date = formatter.date(from: tsStr),
-                  let pct  = Double(pctStr),
-                  date >= cutoff else { return }
-            results.append(RawEvent(date: date, type: type, percentage: pct, charging: src == "AC"))
+        // Event type is the first whitespace-delimited token after the 25-byte timestamp.
+        var p = base + 25
+        let end = bytes.endIndex
+        while p < end, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
+        let typeStart = p
+        while p < end, bytes[p] != 0x20 && bytes[p] != 0x09 { p += 1 }
+        guard p > typeStart else { return nil }
+
+        // Power source immediately follows "Using ": "AC", "Batt", or "BATT".
+        let srcStart = usingIdx + 6
+        guard srcStart + 2 <= end else { return nil }
+        let isAC: Bool
+        var afterSrc: Int
+        if bytes[srcStart] == 0x41, bytes[srcStart + 1] == 0x43 { // "AC"
+            isAC = true
+            afterSrc = srcStart + 2
+        } else if srcStart + 4 <= end,
+                  bytes[srcStart] == 0x42, // 'B'
+                  (bytes[srcStart + 1] == 0x61 || bytes[srcStart + 1] == 0x41), // 'a'/'A'
+                  (bytes[srcStart + 2] == 0x74 || bytes[srcStart + 2] == 0x54), // 't'/'T'
+                  (bytes[srcStart + 3] == 0x74 || bytes[srcStart + 3] == 0x54) { // 't'/'T'
+            isAC = false
+            afterSrc = srcStart + 4
+        } else {
+            return nil
         }
-        return results
+
+        // Skip optional spaces / '(' before "Charge:".
+        while afterSrc < end, bytes[afterSrc] == 0x20 || bytes[afterSrc] == 0x28 { afterSrc += 1 }
+        guard let chargeIdx = findASCII("Charge:", in: bytes[afterSrc..<end]),
+              chargeIdx == afterSrc else { return nil }
+        var d = chargeIdx + 7
+        while d < end, bytes[d] == 0x20 { d += 1 }
+        var pct = 0
+        var digits = 0
+        while d < end, bytes[d] >= 0x30 && bytes[d] <= 0x39 {
+            pct = pct * 10 + Int(bytes[d] - 0x30)
+            digits += 1
+            d += 1
+        }
+        guard digits > 0 else { return nil }
+
+        let type = String(decoding: bytes[typeStart..<p], as: UTF8.self)
+        return RawEvent(date: Date(timeIntervalSince1970: epoch), type: type,
+                        percentage: Double(pct), charging: isAC)
+    }
+
+    // Parses "YYYY-MM-DD HH:MM:SS ±HHMM" into Unix epoch seconds via timegm.
+    private static func parseTimestamp(_ b: ArraySlice<UInt8>, at i: Int) -> TimeInterval? {
+        guard b[i + 4] == 0x2D, b[i + 7] == 0x2D, b[i + 10] == 0x20,
+              b[i + 13] == 0x3A, b[i + 16] == 0x3A, b[i + 19] == 0x20 else { return nil }
+        let signByte = b[i + 20]
+        guard signByte == 0x2B || signByte == 0x2D else { return nil } // '+' or '-'
+        guard let year  = parseDigits(b, i, 4),
+              let mon   = parseDigits(b, i + 5, 2),
+              let day   = parseDigits(b, i + 8, 2),
+              let hour  = parseDigits(b, i + 11, 2),
+              let min   = parseDigits(b, i + 14, 2),
+              let sec   = parseDigits(b, i + 17, 2),
+              let tzH   = parseDigits(b, i + 21, 2),
+              let tzM   = parseDigits(b, i + 23, 2) else { return nil }
+
+        var t = tm()
+        t.tm_year = Int32(year - 1900)
+        t.tm_mon  = Int32(mon - 1)
+        t.tm_mday = Int32(day)
+        t.tm_hour = Int32(hour)
+        t.tm_min  = Int32(min)
+        t.tm_sec  = Int32(sec)
+        let utc = timegm(&t)
+        let tzSeconds = (tzH * 3600 + tzM * 60) * (signByte == 0x2B ? 1 : -1)
+        return TimeInterval(utc - tzSeconds)
+    }
+
+    private static func parseDigits(_ b: ArraySlice<UInt8>, _ offset: Int, _ count: Int) -> Int? {
+        var v = 0
+        for k in 0..<count {
+            let c = b[offset + k]
+            guard c >= 0x30 && c <= 0x39 else { return nil }
+            v = v * 10 + Int(c - 0x30)
+        }
+        return v
+    }
+
+    private static func findASCII(_ needle: StaticString, in haystack: ArraySlice<UInt8>) -> Int? {
+        let nLen = needle.utf8CodeUnitCount
+        guard haystack.count >= nLen else { return nil }
+        let first = needle.utf8Start[0]
+        let limit = haystack.endIndex - nLen
+        var i = haystack.startIndex
+        while i <= limit {
+            if haystack[i] == first {
+                var match = true
+                for k in 1..<nLen {
+                    if haystack[i + k] != needle.utf8Start[k] { match = false; break }
+                }
+                if match { return i }
+            }
+            i += 1
+        }
+        return nil
     }
 
     // One averaged sample per 10-min slot.

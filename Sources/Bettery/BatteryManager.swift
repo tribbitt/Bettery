@@ -7,45 +7,52 @@ enum BatteryState: String, Codable {
     case saverOff
 }
 
+struct PowerSourceSnapshot {
+    let percentage: Double?
+    let isCharging: Bool
+    let powerSourceName: String
+}
+
 final class BatteryManager {
-    // Shared IOPS snapshot→sources→description traversal, used by every reader.
-    private func firstPowerSource<T>(_ extract: ([String: Any]) -> T?) -> T? {
+    // Single IOPSCopyPowerSourcesInfo IPC call returning percentage, charging, and source name.
+    func readPowerSource() -> PowerSourceSnapshot {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources  = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
-        else { return nil }
+              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
+        else {
+            return PowerSourceSnapshot(percentage: nil, isCharging: false, powerSourceName: "Unknown")
+        }
+
+        var percentage: Double?
+        var isCharging = false
+        var sourceName: String?
+
         for src in sources {
-            if let desc = IOPSGetPowerSourceDescription(snapshot, src)?.takeUnretainedValue() as? [String: Any],
-               let v = extract(desc) { return v }
-        }
-        return nil
-    }
+            guard let desc = IOPSGetPowerSourceDescription(snapshot, src)?.takeUnretainedValue() as? [String: Any]
+            else { continue }
 
-    func batteryPercentage() -> Double? {
-        firstPowerSource { desc in
-            guard let cap = desc[kIOPSCurrentCapacityKey] as? Int,
-                  let max = desc[kIOPSMaxCapacityKey] as? Int, max > 0 else { return nil }
-            return Double(cap) / Double(max) * 100.0
-        }
-    }
-
-    func isCharging() -> Bool {
-        firstPowerSource { desc -> Bool? in
-            (desc[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue ? true : nil
-        } ?? false
-    }
-
-    // Returns "AC Power" / "Battery" / "Offline" / "Unknown".
-    func powerSourceName() -> String {
-        firstPowerSource { desc -> String? in
-            guard let state = desc[kIOPSPowerSourceStateKey] as? String else { return nil }
-            switch state {
-            case kIOPSACPowerValue:      return "AC Power"
-            case kIOPSBatteryPowerValue: return "Battery"
-            case kIOPSOffLineValue:      return "Offline"
-            default:                     return state
+            if percentage == nil,
+               let cap = desc[kIOPSCurrentCapacityKey] as? Int,
+               let maxCap = desc[kIOPSMaxCapacityKey] as? Int, maxCap > 0 {
+                percentage = Double(cap) / Double(maxCap) * 100.0
             }
-        } ?? "Unknown"
+            if let state = desc[kIOPSPowerSourceStateKey] as? String {
+                if state == kIOPSACPowerValue { isCharging = true }
+                if sourceName == nil {
+                    switch state {
+                    case kIOPSACPowerValue:      sourceName = "AC Power"
+                    case kIOPSBatteryPowerValue: sourceName = "Battery"
+                    case kIOPSOffLineValue:      sourceName = "Offline"
+                    default:                     sourceName = state
+                    }
+                }
+            }
+        }
+        return PowerSourceSnapshot(percentage: percentage, isCharging: isCharging, powerSourceName: sourceName ?? "Unknown")
     }
+
+    func batteryPercentage() -> Double? { readPowerSource().percentage }
+    func isCharging() -> Bool { readPowerSource().isCharging }
+    func powerSourceName() -> String { readPowerSource().powerSourceName }
 
     // Direct property read — forking pmset every 5s used to burn ~1.7% CPU.
     func isLowPowerModeEnabled() -> Bool {
@@ -104,10 +111,10 @@ final class BatteryManager {
 
     private func trySudoPmset(value: String) -> Bool {
         let task = Process()
-        task.launchPath = "/usr/bin/sudo"
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         task.arguments  = ["-n", "/usr/bin/pmset", "-a", "lowpowermode", value]
-        task.standardOutput = Pipe()
-        task.standardError  = Pipe()
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError  = FileHandle.nullDevice
         do { try task.run() } catch { return false }
         task.waitUntilExit()
         return task.terminationStatus == 0

@@ -1,23 +1,26 @@
 import AppKit
 import SwiftUI
 import Combine
+import IOKit.ps
 
 private extension Publisher where Failure == Never {
     // Drops the initial @Published emission and erases the value, so many
     // publishers with different element types can MergeMany into one sink.
+    // @Published emits before it stores the value, so hop once: a sink that
+    // reads the setting right away would still see the old one.
     func voidChanges() -> AnyPublisher<Void, Never> {
-        dropFirst().map { _ in () }.eraseToAnyPublisher()
+        dropFirst().map { _ in () }.receive(on: DispatchQueue.main).eraseToAnyPublisher()
     }
 }
 
 // Top-anchored panel: expands downward from a fixed top edge.
 final class TopAnchoredPanel: NSPanel {
-    var topY: CGFloat = 0
+    var topY: CGFloat?
     var onCancel: (() -> Void)?
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         var rect = frameRect
-        if topY > 0 { rect.origin.y = topY - rect.size.height }
+        if let topY { rect.origin.y = topY - rect.size.height }
         super.setFrame(rect, display: flag)
     }
     // ColorPicker needs both true so its popover can become key/main.
@@ -41,9 +44,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Left at default (internal) access so the extension in another file
     // can reach them. Otherwise default to `private`.
     var statusItem: NSStatusItem!
-    private var panel: TopAnchoredPanel!
+    // nil until the user first opens the menu — see ensurePanel().
+    private var panel: TopAnchoredPanel?
     private var eventMonitor: Any?
     private var switchObserver: AnyCancellable?
+    // The app that had the focus when the panel opened.
+    private var userApp: NSRunningApplication?
 
     let settings = Settings.shared
     private let history = BatteryHistory.shared
@@ -56,6 +62,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var wakeObserver: NSObjectProtocol?
     private var screenSleepObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
+    private var screenParamsObserver: NSObjectProtocol?
+    private var colorPanelCloseObserver: NSObjectProtocol?
+    private var powerModeObserver: NSObjectProtocol?
+    private var powerSourceHook: CFRunLoopSource?
     // guards applySaver so two ticks can't stack concurrent osascript
     // admin dialogs while the first is still mid-flight
     private var isApplyingChange = false
@@ -72,8 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var partyFrame: Int = 0
     var partyIconLayer: CALayer?
     var partyAnimationKey: PartyCacheKey?
-    // Pre-rasterized party frames so per-frame cost is one button.image swap.
-    var partyCache: (key: PartyCacheKey, images: [NSImage])?
+    // Pre-rasterized party frames, handed straight to the keyframe animation.
+    var partyCache: (key: PartyCacheKey, size: NSSize, frames: [CGImage])?
+    // Identity of the icon currently on the button. nil forces the next repaint
+    // (set whenever something other than refreshIcon owns button.image).
+    var lastIconKey: IconKey?
 
     // eedge-triggered policy, only toggle on transitions. Level-triggered
     // logic would revert the user's manual flips on the very next tick because
@@ -106,22 +119,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let fluctuationThreshold: Int = 4
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Notifier.shared.requestAuthorization()
+        NSApp.mainMenu = Self.makeMainMenu()
+        if settings.notificationsEnabled { Notifier.shared.requestAuthorization() }
 
         // Prime lastBattery* BEFORE setupStatusItem → refreshIcon, otherwise
         // the first paint flashes the property defaults (100%, saverOff).
-        let pct = battery.batteryPercentage() ?? 100
-        let charging = battery.isCharging()
+        let power = battery.readPowerSource()
+        let pct = power.percentage ?? 100
+        let charging = power.isCharging
         let saverOn = battery.isLowPowerModeEnabled()
         lastBatteryPct = pct
         lastBatteryState = charging ? .charging : saverOn ? .saverOn : .saverOff
         appState.saverOn = saverOn
 
         setupStatusItem()
-        setupPanel()
         setupColorPanelAccessory()
         history.loadHistorical()
         observeWake()
+        observePower()
         startLoop()
         refreshNotificationAuthStatus()
         // Settling reconcile: lets IOKit + CPU/GPU samples stabilize before policy fires.
@@ -140,6 +155,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         [wakeObserver, screenSleepObserver, screenWakeObserver]
             .compactMap { $0 }
             .forEach { nc.removeObserver($0) }
+        // Registered on the default center, not NSWorkspace's.
+        [screenParamsObserver, colorPanelCloseObserver, powerModeObserver]
+            .compactMap { $0 }
+            .forEach { NotificationCenter.default.removeObserver($0) }
+        if let powerSourceHook { CFRunLoopSourceInvalidate(powerSourceHook) }
         // Flush samples since the last throttled write.
         history.saveNow()
     }
@@ -182,19 +202,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.screenAsleep = false
             self.syncPartyTimer()
         }
+        // Icons are baked bitmaps, so a change in the attached screens' backing
+        // scale means the cached ones are the wrong resolution. Drop and rebake.
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lastIconKey = nil
+            self.partyCache = nil
+            self.partyAnimationKey = nil
+            self.partyIconLayer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            self.refreshIcon()
+        }
+    }
+
+    // Never on screen, but Command-C, Command-V and the like do nothing without it.
+    private static func makeMainMenu() -> NSMenu {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll), keyEquivalent: "a")
+        let main = NSMenu()
+        main.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        return main
+    }
+
+    // Shows plug, unplug, percentage and Low-Power Mode changes at once. The
+    // 5-sec timer stays as the fallback if either hook is missing or silent.
+    private func observePower() {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        powerSourceHook = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context else { return }
+            Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue().powerDidChange()
+        }, context)?.takeRetainedValue()
+        if let powerSourceHook {
+            CFRunLoopAddSource(CFRunLoopGetMain(), powerSourceHook, .commonModes)
+        }
+        // Can be posted off the main thread; the .main queue brings it back.
+        powerModeObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in self?.powerDidChange() }
     }
 
     // MARK: - Status item
+
+    // Digits of equal width, so that the other menu-bar icons do not move when the
+    // percentage changes.
+    private static let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             // .imageRight places the image tothe right of the title (percentage)
             button.imagePosition = .imageRight
-            button.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            button.font = Self.titleFont
             button.imageHugsTitle = true
             button.action = #selector(togglePanel(_:))
             button.target = self
+            // Fire on mouse down so closing the open panel doesn't race with mouse up.
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
             // Sublayer hosts the party-mode CAKeyframeAnimation; aligned to the
             // cell's imageRect, hidden until party is active.
@@ -250,11 +322,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         .store(in: &cancellables)
 
-        // Reset edge-detection state when autoBoost re-enable so stale prevs
-        // don't make issues on first tick
+        // Reset edge-detection state when autoBoost re-enables so stale prevs
+        // don't make issues on first tick.
         settings.$autoBoost.dropFirst()
             .filter { $0 }
             .sink { [weak self] _ in
+                self?.monitor.resetCPU()
                 self?.prevHighLoad = nil
                 self?.prevBattHealthy = nil
                 self?.prevCharging = nil
@@ -280,10 +353,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Re-check macOS notification permission when the user toggles the
         // Bettery notifications setting on — covers the case where they
         // disabled then re-enabled via System Settings, or first-time enable
-        // after the OS prompt was declined.
+        // after the OS prompt was declined. macOS shows the prompt only once, so
+        // asking again is harmless.
         settings.$notificationsEnabled.dropFirst()
             .filter { $0 }
-            .sink { [weak self] _ in self?.refreshNotificationAuthStatus() }
+            .sink { [weak self] _ in
+                Notifier.shared.requestAuthorization()
+                self?.refreshNotificationAuthStatus()
+            }
             .store(in: &cancellables)
 
         // Start/stop the rainbow ticker on any per-state Party flag change.
@@ -302,28 +379,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // Mounts a per-slot Party toggle in NSColorPanel.accessoryView while a
-    // fill picker is open. Each fill row sets appState.activeFillSlot before
-    // the panel opens; closing the panel clears the slot.
+    // fill picker is open. Avoid touching NSColorPanel.shared at launch —
+    // instantiating it eagerly loads the entire system color picker (~20 MB).
     private func setupColorPanelAccessory() {
         appState.$activeFillSlot
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] slot in
                 guard let self else { return }
                 if let slot = slot {
                     let hosting = NSHostingView(rootView: ColorPanelAccessory(settings: self.settings, slot: slot))
                     hosting.frame = NSRect(x: 0, y: 0, width: 260, height: 36)
                     NSColorPanel.shared.accessoryView = hosting
-                } else {
+                } else if NSColorPanel.sharedColorPanelExists {
                     NSColorPanel.shared.accessoryView = nil
                 }
             }
             .store(in: &cancellables)
 
-        NotificationCenter.default.addObserver(
+        colorPanelCloseObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
-            object: NSColorPanel.shared,
+            object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            guard note.object is NSColorPanel else { return }
             self?.appState.activeFillSlot = nil
         }
     }
@@ -336,14 +415,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // macOS picks the auto menubar color (light/dark aware).
     // icon itself won't be native bc 
     private func updateMenuBarTitle(percentage: Double) {
-        let newTitle: String
-        if settings.showPercentage {
-            let pct = max(0, min(100, Int(percentage.rounded())))
-            newTitle = "\(pct)%"
-        } else {
-            newTitle = ""
-        }
+        let pct = max(0, min(100, Int(percentage.rounded())))
+        let newTitle = settings.showPercentage ? "\(pct)%" : ""
         guard let button = statusItem.button else { return }
+
+        // Before the early return, because the title stays "" while the percentage is hidden.
+        let label = "Battery \(pct)%"
+        if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
 
         let dark = settings.darkIcon
         if lastAppliedTitle == newTitle, lastAppliedDark == dark { return }
@@ -354,7 +432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 string: newTitle,
                 attributes: [
                     .foregroundColor: NSColor.black,
-                    .font: NSFont.menuBarFont(ofSize: 0)
+                    .font: Self.titleFont
                 ]
             )
         } else {
@@ -374,14 +452,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // is in progress the blink owns the icon — refreshIcon no-ops.
     private func refreshIcon() {
         if blinkTimer != nil { return }
-        guard let button = statusItem.button else { return }
         if currentStateIsParty && !screenAsleep {
+            lastIconKey = nil       // the animation owns button.image from here
             ensurePartyAnimation()
         } else {
             stopPartyAnimation()
             partyCache = nil
-            button.image = composedIcon(percentage: lastBatteryPct, state: lastBatteryState)
+            paintStaticIcon()
         }
+    }
+
+    // Composes and assigns only when the icon's identity actually changed.
+    // Skipping the assignment is the point: each one schedules an NSStatusItem
+    // replicant snapshot, which software-renders the button and runs Auto Layout.
+    private func paintStaticIcon() {
+        guard let button = statusItem.button else { return }
+        let key = iconKey(percentage: lastBatteryPct, state: lastBatteryState)
+        guard key != lastIconKey else { return }
+        button.image = composedIcon(percentage: lastBatteryPct, state: lastBatteryState)
+        lastIconKey = key
     }
 
     // 3-second warning blink. Idempotent — re-trigger during a blink is a no-op.
@@ -434,19 +523,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func syncPartyTimer() {
         if blinkTimer != nil { return }
         if currentStateIsParty && !screenAsleep {
+            lastIconKey = nil
             ensurePartyAnimation()
         } else {
             stopPartyAnimation()
             // Restore the static icon if we just left party.
-            if !currentStateIsParty, let button = statusItem.button {
-                button.image = composedIcon(percentage: lastBatteryPct, state: lastBatteryState)
-            }
+            if !currentStateIsParty { paintStaticIcon() }
         }
     }
 
     // MARK: - Panel
 
-    private func setupPanel() {
+    // Built on first open, not at launch. A live NSHostingController re-evaluates
+    // MainMenuView (and the 24-hour graph) on every @Published write, so an
+    // eagerly-built panel pays SwiftUI's full invalidation cost on every 5-sec
+    // tick while never being on screen.
+    private func ensurePanel() -> TopAnchoredPanel {
+        if let panel { return panel }
+        let created = makePanel()
+        panel = created
+        return created
+    }
+
+    private func makePanel() -> TopAnchoredPanel {
         let root = MainMenuView(
             history: history,
             settings: settings,
@@ -460,29 +559,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hc.sizingOptions = [.preferredContentSize]
 
         // .nonactivatingPanel lets it take clicks and typing while another app stays active.
-        panel = TopAnchoredPanel(
+        let created = TopAnchoredPanel(
             contentRect: .zero,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        panel.contentViewController = hc
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.level = .popUpMenu
-        panel.animationBehavior = .none
-        panel.isMovable = false
-        panel.hasShadow = true
+        created.contentViewController = hc
+        created.isOpaque = false
+        created.backgroundColor = .clear
+        created.level = .popUpMenu
+        created.animationBehavior = .none
+        created.isMovable = false
+        created.hasShadow = true
         // Hide it ourselves so that the monitors are removed too.
-        panel.hidesOnDeactivate = false
+        created.hidesOnDeactivate = false
         // Without this, opening it over a full-screen app shows it on another Space.
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.onCancel = { [weak self] in self?.hidePanel() }
+        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        created.onCancel = { [weak self] in self?.hidePanel(returningFocus: true) }
+        return created
     }
 
     @objc private func togglePanel(_ sender: Any?) {
-        if panel.isVisible {
-            hidePanel()
+        if panel?.isVisible == true {
+            hidePanel(returningFocus: true)
         } else {
             showPanel()
         }
@@ -491,6 +591,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPanel() {
         guard let button = statusItem.button,
               let buttonWindow = button.window else { return }
+        let panel = ensurePanel()
+        // The panel's bindings are only fed while it is open — refresh them now
+        // so the first frame is current rather than whatever the last close left.
+        refreshPanelState()
 
         // OS permission may have changed since last check.
         refreshNotificationAuthStatus()
@@ -504,19 +608,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Force initial layout so preferredContentSize is populated.
         panel.contentViewController?.view.layoutSubtreeIfNeeded()
         let size = panel.contentViewController?.preferredContentSize ?? CGSize(width: 280, height: 320)
-        // Right-align to button, clamped to the screen bounds.
-        let screenMaxX = buttonRect.minX > 0
-            ? (NSScreen.screens.first(where: { $0.frame.contains(buttonRect.origin) }) ?? NSScreen.main)?.frame.maxX ?? buttonRect.maxX
-            : (NSScreen.main?.frame.maxX ?? buttonRect.maxX)
-        var panelX = buttonRect.maxX - size.width
-        panelX = min(panelX, screenMaxX - size.width)
-        panelX = max(panelX, 0)
+        // Right-align to button, clamped to the button's screen. Its minX is negative
+        // when the display is to the left of the main one.
+        let screenRect = (buttonWindow.screen ?? NSScreen.main)?.frame ?? buttonRect
+        let panelX = max(min(buttonRect.maxX, screenRect.maxX) - size.width, screenRect.minX)
         panel.setFrame(NSRect(x: panelX, y: 0, width: size.width, height: size.height),
                        display: true)
         // Do not activate the app: that takes the focus from the user's window and does not
         // give it back. A key panel still gets Escape and typing, and draws active switches.
+        userApp = NSWorkspace.shared.frontmostApplication
         panel.orderFrontRegardless()
         panel.makeKey()
+        // The button clears its highlight when it finishes handling the click.
+        DispatchQueue.main.async { [weak self] in
+            if self?.panel?.isVisible == true { button.highlight(true) }
+        }
 
         // Drop any stale monitors before installing fresh ones.
         removePanelMonitors()
@@ -540,9 +646,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in self?.hidePanel() }
     }
 
-    private func hidePanel() {
-        panel.orderOut(nil)
+    // Menu-only state. Reading power source and sleep assertions costs an IOKit
+    // round trip plus an NSRunningApplication/icon lookup per holder, so it runs
+    // on open and on ticks while open — never while the panel is closed.
+    private func refreshPanelState(saverOn: Bool? = nil, powerSourceName: String? = nil) {
+        appState.saverOn = saverOn ?? battery.isLowPowerModeEnabled()
+        appState.powerSource = powerSourceName ?? battery.powerSourceName()
+        appState.significantApps = AssertionsMonitor.appsUsingSignificantEnergy()
+    }
+
+    // `returningFocus` is false when the user has already chosen another app.
+    private func hidePanel(returningFocus: Bool = false) {
         removePanelMonitors()
+        // Saves the number the user is typing.
+        panel?.makeFirstResponder(nil)
+        panel?.orderOut(nil)
+        statusItem.button?.highlight(false)
+        if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.close() }
+        // A click in the color panel activates this app.
+        if returningFocus, NSWorkspace.shared.frontmostApplication == .current { userApp?.activate() }
+        userApp = nil
     }
 
     private func removePanelMonitors() {
@@ -564,26 +687,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func tick() {
-        let cpu = monitor.sampleCPU()
-        let gpu = monitor.sampleGPU()
-        // Last-known fallback so a transient IOKit nil doesn't mask low-battery.
-        let battPct = battery.batteryPercentage() ?? lastBatteryPct
-        let charging = battery.isCharging()
-        let saverOn = battery.isLowPowerModeEnabled()
-        appState.saverOn = saverOn
-        appState.powerSource = battery.powerSourceName()
-        appState.significantApps = AssertionsMonitor.appsUsingSignificantEnergy()
-        updateMenuBarTitle(percentage: battPct)
+        let power = readPower()
+        showPower(power)
+        history.append(percentage: power.percentage, state: power.state)
+        // Skip CPU/GPU polling completely when auto-boost is off.
+        if settings.autoBoost {
+            let cpu = monitor.sampleCPU()
+            let gpu = monitor.sampleGPU()
+            evaluatePolicy(cpu: cpu, gpu: gpu, batt: power.percentage, charging: power.charging, saverOn: power.saverOn)
+        }
+    }
 
-        let state: BatteryState = charging ? .charging : saverOn ? .saverOn : .saverOff
-        lastBatteryPct = battPct
-        lastBatteryState = state
+    // Hook handler. Display only: the policy stays on the tick, because its
+    // streak and CPU deltas count 5-sec intervals, and because a loose plug can
+    // drop AC for a second, which must not toggle Low-Power Mode twice.
+    private func powerDidChange() {
+        // applySaver shows and records its own change when it finishes.
+        guard !isApplyingChange else { return }
+        let power = readPower()
+        let stateChanged = power.state != lastBatteryState
+        // Most wake-ups only carry a new time estimate, which is never shown.
+        // The saver switch can also change without a state change, while charging.
+        guard stateChanged || power.percentage != lastBatteryPct || panelIsStale(power) else { return }
+        showPower(power)
+        // Exact transition point for the graph; plain percentages wait for the tick.
+        if stateChanged { history.append(percentage: power.percentage, state: power.state) }
+    }
+
+    private func panelIsStale(_ power: PowerReading) -> Bool {
+        panel?.isVisible == true
+            && (appState.saverOn != power.saverOn || appState.powerSource != power.sourceName)
+    }
+
+    private struct PowerReading {
+        let percentage: Double
+        let charging: Bool
+        let saverOn: Bool
+        let sourceName: String
+        var state: BatteryState { charging ? .charging : saverOn ? .saverOn : .saverOff }
+    }
+
+    private func readPower() -> PowerReading {
+        // Single IOKit power-source snapshot for percentage, charging, and source name.
+        let power = battery.readPowerSource()
+        return PowerReading(
+            // Last-known fallback so a transient IOKit nil doesn't mask low-battery.
+            percentage: power.percentage ?? lastBatteryPct,
+            charging: power.isCharging,
+            saverOn: battery.isLowPowerModeEnabled(),
+            sourceName: power.powerSourceName
+        )
+    }
+
+    private func showPower(_ power: PowerReading) {
+        // Only feed the panel's bindings while it can actually be seen. Each
+        // @Published write invalidates the SwiftUI tree whether or not it is
+        // on screen, and the assertions scan below is pure menu-content work.
+        if panel?.isVisible == true {
+            refreshPanelState(saverOn: power.saverOn, powerSourceName: power.sourceName)
+        }
+        updateMenuBarTitle(percentage: power.percentage)
+
+        lastBatteryPct = power.percentage
+        lastBatteryState = power.state
 
         // Warning blink on the transition INTO low-battery. Skipped (along
         // with prevFillSlot updates) while display is asleep, so the post-wake
         // tick can still see the transition and blink for the now-visible user.
         // First tick (prevFillSlot == nil) is also exempt.
-        let newSlot = fillSlot(percentage: battPct, state: state)
+        let newSlot = fillSlot(percentage: power.percentage, state: power.state)
         if !screenAsleep {
             if settings.warningBlinkEnabled,
                let prev = prevFillSlot, prev != .lowBattery, newSlot == .lowBattery {
@@ -594,10 +766,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         syncPartyTimer()
         refreshIcon()
-        history.append(percentage: battPct, state: state)
-        if settings.autoBoost {
-            evaluatePolicy(cpu: cpu, gpu: gpu, batt: battPct, charging: charging, saverOn: saverOn)
-        }
     }
 
     private func evaluatePolicy(cpu: Double, gpu: Double, batt: Double, charging: Bool, saverOn: Bool) {
@@ -735,8 +903,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let cpu = monitor.sampleCPU()
         let gpu = monitor.sampleGPU()
         // Last-known fallback so a transient IOKit nil doesn't mask low-battery.
-        let batt = battery.batteryPercentage() ?? lastBatteryPct
-        let charging = battery.isCharging()
+        let power = battery.readPowerSource()
+        let batt = power.percentage ?? lastBatteryPct
+        let charging = power.isCharging
         let saverOn = battery.isLowPowerModeEnabled()
 
         let highLoad = cpu > settings.saverOffAtCPU || gpu > settings.saverOffAtGPU

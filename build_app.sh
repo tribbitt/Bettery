@@ -9,12 +9,28 @@ BUNDLE_ID="com.bettery.bettery"
 UNIVERSAL=false
 for arg in "$@"; do [[ "$arg" == "--universal" ]] && UNIVERSAL=true; done
 
-if $UNIVERSAL; then
-    swift build -c release --arch arm64 --arch x86_64
-    BUILD_DIR=".build/apple/Products/Release"
-else
-    swift build -c release
-    BUILD_DIR=".build/$(uname -m)-apple-macosx/release"
+# GOTCHA: never hardcode the SwiftPM output path. Swift 6.4 moved it to
+# .build/out/Products/Release, and the previously hardcoded
+# .build/<arch>-apple-macosx/release still held a months-old binary — so every
+# build compiled the current source and then shipped the stale one.
+# Always ask the toolchain where it put the product.
+BUILD_ARGS=(-c release -Xswiftc -Osize -Xlinker -dead_strip)
+$UNIVERSAL && BUILD_ARGS+=(--arch arm64 --arch x86_64)
+
+swift build "${BUILD_ARGS[@]}"
+BUILD_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
+
+if [ ! -x "$BUILD_DIR/$BINARY" ]; then
+    echo "error: no $BINARY at $BUILD_DIR" >&2
+    exit 1
+fi
+# Fail loudly rather than silently packaging a stale artifact. An unchanged
+# mtime is fine (SwiftPM skips relinking when nothing changed) — what is never
+# fine is output older than the sources it was built from.
+STALE="$(find Sources Package.swift -type f -newer "$BUILD_DIR/$BINARY" -print -quit)"
+if [ -n "$STALE" ]; then
+    echo "error: $BUILD_DIR/$BINARY is older than $STALE — stale build output" >&2
+    exit 1
 fi
 
 # Assemble bundle
@@ -22,6 +38,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BUILD_DIR/$BINARY" "$APP/Contents/MacOS/$BINARY"
+strip -x "$APP/Contents/MacOS/$BINARY"
 
 # SwiftPM resource bundle (Package name _ Target name)
 RESOURCE_BUNDLE="${BINARY}_${BINARY}.bundle"
@@ -30,10 +47,11 @@ if [ -d "$BUILD_DIR/$RESOURCE_BUNDLE" ]; then
 fi
 
 # App icon
-ICONSET_DIR="/tmp/Bettery.iconset"
+TEMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEMP_DIR"' EXIT
+ICONSET_DIR="$TEMP_DIR/Bettery.iconset"
 swift icons/make_icns.swift icons/betterywhiteicon.png "$ICONSET_DIR"
 iconutil -c icns "$ICONSET_DIR" -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf "$ICONSET_DIR"
 
 # Info.plist
 cat > "$APP/Contents/Info.plist" << PLIST

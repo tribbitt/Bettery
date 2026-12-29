@@ -15,6 +15,25 @@ struct IconAsset {
     let pxToPt: CGFloat
 }
 
+// MARK: - Static icon cache key
+
+// Every input composedIcon reads. Reassigning button.image schedules an
+// NSStatusItem replicant snapshot (software CALayer render + a full Auto Layout
+// pass), so the 5-sec tick must not repaint an icon that has not changed.
+// pct is bucketed to whole percent: the fill rect is ~10 pt wide, so a sub-1%
+// change cannot move it by a whole pixel even at @2x.
+struct IconKey: Equatable {
+    let pct: Int
+    let state: BatteryState
+    let slot: FillSlot
+    let enableFill: Bool
+    let enableSmiley: Bool
+    let darkIcon: Bool
+    let assetName: String
+    let fillColor: Color
+    let smileyColor: Color
+}
+
 // MARK: - Party cache key
 
 // Captures the inputs each cached party frame depends on. slot subsumes the
@@ -127,35 +146,37 @@ extension AppDelegate {
     }
 
     func loadIconAsset(named name: String) -> IconAsset? {
-        guard let url = Bundle.module.url(forResource: name, withExtension: "png"),
-              let original = NSImage(contentsOf: url),
-              let originalCG = original.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let croppedCG = trimTransparentEdges(originalCG) else { return nil }
-        let pxToPt = original.size.width / CGFloat(originalCG.width)
-        let smileyCG = extractSmileyImage(croppedCG)
-        // outlineCG = cropped with smiley pixels punched out (destinationOut),
-        // used when Smiley is off so dots don't bleed through at 75% alpha.
-        let outlineCG: CGImage? = smileyCG.flatMap { smiley in
-            let w = croppedCG.width, h = croppedCG.height
-            let cs = CGColorSpaceCreateDeviceRGB()
-            guard let ctx = CGContext(data: nil, width: w, height: h,
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: cs,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return nil }
-            ctx.draw(croppedCG, in: CGRect(x: 0, y: 0, width: w, height: h))
-            ctx.setBlendMode(.destinationOut)
-            ctx.draw(smiley, in: CGRect(x: 0, y: 0, width: w, height: h))
-            return ctx.makeImage()
+        autoreleasepool {
+            guard let url = Bundle.module.url(forResource: name, withExtension: "png"),
+                  let original = NSImage(contentsOf: url),
+                  let originalCG = original.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  let croppedCG = trimTransparentEdges(originalCG) else { return nil }
+            let pxToPt = original.size.width / CGFloat(originalCG.width)
+            let smileyCG = extractSmileyImage(croppedCG)
+            // outlineCG = cropped with smiley pixels punched out (destinationOut),
+            // used when Smiley is off so dots don't bleed through at 75% alpha.
+            let outlineCG: CGImage? = smileyCG.flatMap { smiley in
+                let w = croppedCG.width, h = croppedCG.height
+                let cs = CGColorSpaceCreateDeviceRGB()
+                guard let ctx = CGContext(data: nil, width: w, height: h,
+                                          bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                else { return nil }
+                ctx.draw(croppedCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.setBlendMode(.destinationOut)
+                ctx.draw(smiley, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return ctx.makeImage()
+            }
+            return IconAsset(
+                croppedCG: croppedCG,
+                smileyCG: smileyCG,
+                outlineCG: outlineCG,
+                darkCroppedCG: Self.tintBlack(croppedCG),
+                darkSmileyCG:  smileyCG.flatMap { Self.tintBlack($0) },
+                darkOutlineCG: outlineCG.flatMap { Self.tintBlack($0) },
+                pxToPt: pxToPt
+            )
         }
-        return IconAsset(
-            croppedCG: croppedCG,
-            smileyCG: smileyCG,
-            outlineCG: outlineCG,
-            darkCroppedCG: Self.tintBlack(croppedCG),
-            darkSmileyCG:  smileyCG.flatMap { Self.tintBlack($0) },
-            darkOutlineCG: outlineCG.flatMap { Self.tintBlack($0) },
-            pxToPt: pxToPt
-        )
     }
 
     // Solid-black repaint, alpha preserved. Done once per asset, never per frame.
@@ -175,6 +196,42 @@ extension AppDelegate {
     }
 
     // MARK: Compose icon
+
+    // GOTCHA: never hand AppKit a closure-backed NSImage(size:flipped:) for the
+    // status item. AppKit re-runs the drawing handler on EVERY draw of the image
+    // — each menu-bar redraw and each NSStatusItem replicant snapshot — so the
+    // whole compose cost is paid again and again. Rasterizing once here keeps a
+    // status-item repaint to a bitmap blit.
+    static func rasterized(size: NSSize, _ draw: (NSRect) -> Void) -> NSImage? {
+        // Trade-off of baking: unlike a closure-backed image, a bitmap cannot
+        // redraw itself at the destination's resolution. Bake at the highest
+        // backing scale attached, so the icon is never under-sampled when the
+        // menu bar moves to a Retina display. iconScaleDidChange() rebakes when
+        // the screen set changes.
+        let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2.0
+        let pxW = max(1, Int((size.width  * scale).rounded()))
+        let pxH = max(1, Int((size.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pxW, pixelsHigh: pxH,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else { return nil }
+        // GOTCHA: set rep.size (points) BEFORE building the context. The context
+        // derives its point-to-pixel scale from rep.size at creation time; a rep
+        // still carrying its default pixel-valued size yields a 1:1 context, so
+        // drawing into a `size`-sized rect covers only part of the bitmap and the
+        // icon renders at half scale.
+        rep.size = size
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        draw(NSRect(origin: .zero, size: size))
+        ctx.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+        let img = NSImage(size: size)
+        img.addRepresentation(rep)
+        return img
+    }
 
     // State-colored fill rect underneath + smiley PNG on top. blink overrides
     // the normal pct/fill choices: .fullFill = max-width red fill, .empty = no fill.
@@ -209,7 +266,7 @@ extension AppDelegate {
             fillColor = fillNSColorForBattery(percentage: percentage, state: state)
         }
 
-        let img = NSImage(size: renderSize, flipped: false) { rect in
+        let img = Self.rasterized(size: renderSize) { rect in
             // Battery body insets (fractions of bounds so they scale).
             let leftInset    = rect.width  * 0.075
             let rightInset   = rect.width  * 0.22       // wider to clear the tip
@@ -257,31 +314,46 @@ extension AppDelegate {
                 let partyTint = !darkOn
                     && self.isPartyState(percentage: percentage, state: state)
                     && !self.settings.enableFill
-                if partyTint, let smiley = assets.smileyCG {
-                    let tinted = NSImage(size: rect.size, flipped: false) { drawRect in
-                        NSImage(cgImage: smiley, size: drawRect.size).draw(in: drawRect)
-                        fillColor.set()
-                        drawRect.fill(using: .sourceIn)
-                        return true
-                    }
-                    tinted.draw(in: rect)
-                } else if darkOn, let smiley = assets.darkSmileyCG ?? assets.smileyCG {
-                    NSImage(cgImage: smiley, size: rect.size).draw(in: rect)
-                } else if let smiley = assets.smileyCG {
+                if partyTint, let smiley = assets.smileyCG,
+                   let cg = NSGraphicsContext.current?.cgContext {
+                    cg.saveGState()
+                    cg.clip(to: rect, mask: smiley)
+                    fillColor.setFill()
+                    cg.fill(rect)
+                    cg.restoreGState()
+                } else if darkOn, let smiley = assets.darkSmileyCG ?? assets.smileyCG,
+                          let cg = NSGraphicsContext.current?.cgContext {
+                    cg.draw(smiley, in: rect)
+                } else if let smiley = assets.smileyCG,
+                          let cg = NSGraphicsContext.current?.cgContext {
                     let smileyColor = NSColor(self.settings.smileyColor(for: slot).wrappedValue)
-                    let tinted = NSImage(size: rect.size, flipped: false) { drawRect in
-                        NSImage(cgImage: smiley, size: drawRect.size).draw(in: drawRect)
-                        smileyColor.set()
-                        drawRect.fill(using: .sourceIn)
-                        return true
-                    }
-                    tinted.draw(in: rect)
+                    cg.saveGState()
+                    cg.clip(to: rect, mask: smiley)
+                    smileyColor.setFill()
+                    cg.fill(rect)
+                    cg.restoreGState()
                 }
             }
-            return true
         }
-        img.isTemplate = false
+        img?.isTemplate = false
         return img
+    }
+
+    // Identity of the static icon. Party frames are excluded — they are keyed
+    // separately by PartyCacheKey and driven by the animation, not by refreshIcon.
+    func iconKey(percentage: Double, state: BatteryState) -> IconKey {
+        let slot = fillSlot(percentage: percentage, state: state)
+        return IconKey(
+            pct: Int(max(0, min(100, percentage)).rounded()),
+            state: state,
+            slot: slot,
+            enableFill: settings.enableFill,
+            enableSmiley: settings.enableSmiley,
+            darkIcon: settings.darkIcon,
+            assetName: settings.smileyAssetName(for: slot),
+            fillColor: settings.fillColor(for: slot).wrappedValue,
+            smileyColor: settings.smileyColor(for: slot).wrappedValue
+        )
     }
 
     // NSColor-typed sibling of settings.fillColor(for:) — avoids the
@@ -300,25 +372,28 @@ extension AppDelegate {
         guard let button = statusItem.button else { return }
         let frame: BlinkFrame = (blinkPhase % 2 == 0) ? .fullFill : .empty
         button.image = composedIcon(percentage: lastBatteryPct, state: lastBatteryState, blink: frame)
+        lastIconKey = nil       // blink frames aren't the static icon; force a repaint after
     }
 
     // MARK: Party animation
 
-    // Rasterizes each party frame eagerly so the status item gets a cached
-    // CGImage instead of re-running composedIcon's draw closure on demand.
-    func buildPartyImageCache() -> [NSImage] {
-        var out: [NSImage] = []
+    // Builds the CGImages the keyframe animation consumes directly, plus the
+    // point size the button must reserve for them.
+    func buildPartyFrames() -> (size: NSSize, frames: [CGImage]) {
+        var out: [CGImage] = []
         out.reserveCapacity(PartyLUT.frames)
+        var size = NSSize.zero
         let saved = partyFrame
         for f in 0..<PartyLUT.frames {
             partyFrame = f
             if let img = composedIcon(percentage: lastBatteryPct, state: lastBatteryState),
                let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                out.append(NSImage(cgImage: cg, size: img.size))
+                size = img.size
+                out.append(cg)
             }
         }
         partyFrame = saved
-        return out
+        return (size, out)
     }
 
     // Idempotent: skips work if the key already matches the running animation.
@@ -339,19 +414,18 @@ extension AppDelegate {
         if partyAnimationKey == key, layer.animation(forKey: "party") != nil { return }
 
         if partyCache?.key != key {
-            partyCache = (key, buildPartyImageCache())
+            let built = buildPartyFrames()
+            partyCache = (key, built.size, built.frames)
         }
-        guard let nsImages = partyCache?.images, !nsImages.isEmpty else { return }
-        let cgImages = nsImages.compactMap { $0.cgImage(forProposedRect: nil, context: nil, hints: nil) }
-        guard cgImages.count == nsImages.count else { return }
+        guard let cache = partyCache, !cache.frames.isEmpty else { return }
 
-        button.image = NSImage(size: nsImages[0].size)
+        button.image = NSImage(size: cache.size)
         updatePartyLayerFrame()
         layer.isHidden = false
 
         let anim = CAKeyframeAnimation(keyPath: "contents")
-        anim.values = cgImages
-        anim.duration = Double(cgImages.count) / PartyLUT.fps
+        anim.values = cache.frames
+        anim.duration = Double(cache.frames.count) / PartyLUT.fps
         anim.repeatCount = .infinity
         anim.calculationMode = .discrete
         layer.removeAnimation(forKey: "party")
@@ -392,40 +466,49 @@ extension AppDelegate {
                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         scan.draw(cg, in: CGRect(x: 1, y: 1, width: origW, height: origH))
 
-        // Pass 1: flood-fill exterior from the (0,0) padding pixel.
-        var exterior = Array(repeating: false, count: w * h)
-        var efStack: [(Int, Int)] = [(0, 0)]
-        while let (x, y) = efStack.popLast() {
-            guard x >= 0, x < w, y >= 0, y < h else { continue }
-            let idx = y*w + x
-            if exterior[idx] || pixels[y*bpr + x*bpp + 3] > 5 { continue }
-            exterior[idx] = true
-            efStack.append((x+1, y)); efStack.append((x-1, y))
-            efStack.append((x, y+1)); efStack.append((x, y-1))
+        // Pass 1: flood-fill exterior from the (0,0) padding pixel using flat indices.
+        var exterior = [UInt8](repeating: 0, count: w * h)
+        var stack: [Int] = [0]
+        stack.reserveCapacity(w * 4)
+        while let idx = stack.popLast() {
+            if exterior[idx] != 0 || pixels[idx * 4 + 3] > 5 { continue }
+            exterior[idx] = 1
+            let x = idx % w
+            let y = idx / w
+            if x + 1 < w { stack.append(idx + 1) }
+            if x > 0     { stack.append(idx - 1) }
+            if y + 1 < h { stack.append(idx + w) }
+            if y > 0     { stack.append(idx - w) }
         }
 
         // Pass 2: 4-connected label of opaque pixels; mark components touching exterior.
-        var label = Array(repeating: -1, count: w * h)
+        var label = [Int32](repeating: -1, count: w * h)
         var touchesExterior: [Bool] = []
-        for y in 0..<h {
-            for x in 0..<w {
-                guard pixels[y*bpr + x*bpp + 3] > 5, label[y*w + x] == -1 else { continue }
-                let id = touchesExterior.count
-                touchesExterior.append(false)
-                var stack: [(Int, Int)] = [(x, y)]
-                while let (cx, cy) = stack.popLast() {
-                    guard cx >= 0, cx < w, cy >= 0, cy < h else { continue }
-                    let pIdx = cy*w + cx
-                    if label[pIdx] != -1 || pixels[cy*bpr + cx*bpp + 3] <= 5 { continue }
-                    label[pIdx] = id
-                    for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                        let nx = cx + dx, ny = cy + dy
-                        if nx >= 0, nx < w, ny >= 0, ny < h, exterior[ny*w + nx] {
-                            touchesExterior[id] = true
-                        }
-                    }
-                    stack.append((cx+1, cy)); stack.append((cx-1, cy))
-                    stack.append((cx, cy+1)); stack.append((cx, cy-1))
+        for idx in 0..<(w * h) {
+            guard pixels[idx * 4 + 3] > 5, label[idx] == -1 else { continue }
+            let id = Int32(touchesExterior.count)
+            touchesExterior.append(false)
+            stack.append(idx)
+            while let pIdx = stack.popLast() {
+                if label[pIdx] != -1 || pixels[pIdx * 4 + 3] <= 5 { continue }
+                label[pIdx] = id
+                let x = pIdx % w
+                let y = pIdx / w
+                if x + 1 < w {
+                    if exterior[pIdx + 1] != 0 { touchesExterior[Int(id)] = true }
+                    else { stack.append(pIdx + 1) }
+                }
+                if x > 0 {
+                    if exterior[pIdx - 1] != 0 { touchesExterior[Int(id)] = true }
+                    else { stack.append(pIdx - 1) }
+                }
+                if y + 1 < h {
+                    if exterior[pIdx + w] != 0 { touchesExterior[Int(id)] = true }
+                    else { stack.append(pIdx + w) }
+                }
+                if y > 0 {
+                    if exterior[pIdx - w] != 0 { touchesExterior[Int(id)] = true }
+                    else { stack.append(pIdx - w) }
                 }
             }
         }
@@ -436,10 +519,10 @@ extension AppDelegate {
         var foundAny = false
         for y in 1..<(h - 1) {
             for x in 1..<(w - 1) {
-                let l = label[y*w + x]
+                let l = Int(label[y * w + x])
                 guard l != -1, !touchesExterior[l] else { continue }
-                let srcIdx = y*bpr + x*bpp
-                let dstIdx = (y - 1)*outBpr + (x - 1)*bpp
+                let srcIdx = (y * w + x) * bpp
+                let dstIdx = (y - 1) * outBpr + (x - 1) * bpp
                 smileyBuf[dstIdx + 0] = 255
                 smileyBuf[dstIdx + 1] = 255
                 smileyBuf[dstIdx + 2] = 255

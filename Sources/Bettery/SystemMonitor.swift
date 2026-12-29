@@ -3,7 +3,20 @@ import IOKit
 import Darwin
 
 final class SystemMonitor {
+    private static let perfStatsKey = "PerformanceStatistics" as CFString
+
     private var prevCPUTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
+    // Cache IOAccelerator service handles so sampleGPU() avoids re-matching every tick.
+    private var gpuServices: [io_service_t] = []
+    private var discoveredGPU = false
+
+    deinit {
+        for service in gpuServices { IOObjectRelease(service) }
+    }
+
+    func resetCPU() {
+        prevCPUTicks = nil
+    }
 
     func sampleCPU() -> Double {
         var cpuLoadInfo = host_cpu_load_info()
@@ -32,28 +45,26 @@ final class SystemMonitor {
         return ((dUser + dSystem + dNice) / total) * 100.0
     }
 
-    // Only tested on apple silicon idk if this works for Intel macs
-
+    // Only tested on Apple Silicon. Reads only PerformanceStatistics rather than
+    // copying the entire IOAccelerator property dictionary every tick.
     func sampleGPU() -> Double {
-        var iterator: io_iterator_t = 0
-        let matching = IOServiceMatching("IOAccelerator") 
-        let result = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
-        guard result == KERN_SUCCESS else { return 0 }
-        defer { IOObjectRelease(iterator) }
+        if !discoveredGPU {
+            discoveredGPU = true
+            var iterator: io_iterator_t = 0
+            if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS {
+                defer { IOObjectRelease(iterator) }
+                var service = IOIteratorNext(iterator)
+                while service != 0 {
+                    gpuServices.append(service)
+                    service = IOIteratorNext(iterator)
+                }
+            }
+        }
 
         var utilization: Double = 0
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            defer {
-                IOObjectRelease(service)
-                service = IOIteratorNext(iterator)
-            }
-            var props: Unmanaged<CFMutableDictionary>?
-            guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-                  let dict = props?.takeRetainedValue() as? [String: Any],
-                  let stats = dict["PerformanceStatistics"] as? [String: Any] else {
-                continue
-            }
+        for service in gpuServices {
+            guard let prop = IORegistryEntryCreateCFProperty(service, Self.perfStatsKey, kCFAllocatorDefault, 0),
+                  let stats = prop.takeRetainedValue() as? [String: Any] else { continue }
             if let busy = stats["Device Utilization %"] as? Double {
                 utilization = max(utilization, busy)
             } else if let busy = stats["Device Utilization %"] as? Int {

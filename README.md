@@ -7,8 +7,9 @@ A drop-in replacement for the MacOS menu bar Battery widget. Offers convenience,
 ## Features
 
 - **Automatic Energy Mode**: If you're running an intensive app, Bettery assumes that's not the time to save battery. Past a threshold you can set, Bettery toggles Low-Power Mode on/off for you based on live CPU/GPU load, with a battery-percentage floor so it stays on when you're running low.
+- **Instant updates**: The icon changes as soon as you plug in, unplug, or change Low-Power Mode. 
 - **Menu-bar icon**: Fills like the native battery icon with state-aware (customizable!) colors, plus an optional smiley that frowns when battery gets low. 
-- **24-hour battery graph**: A scrolling graph to show you 24 hours of battery history. 
+- **24-hour battery graph**: A small version of the Battery Level graph in System Settings. Each bar shows 30 minutes. Low-Power Mode is yellow, and 10% or less is red. 
 - **Significant-energy apps**: See and kill apps that are draining your battery with one click. 
 - **Customization**: Change graph and fill colors (including a Party Mode which makes the widget RGB), font, smiley face, light/dark overlay, and more. 
 
