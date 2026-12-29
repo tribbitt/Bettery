@@ -282,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Apple's own digits are 10 pt. Digits of equal width, so that the other menu-bar icons do
     // not move when the percentage changes.
     private static var titleFont: NSFont {
-        .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize - 2, weight: .medium)
+        .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize - 1, weight: .regular)
     }
 
     private func setupStatusItem() {
