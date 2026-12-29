@@ -58,8 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panelObservers: [AnyCancellable] = []
     // The app that had the focus when the panel opened.
     private var userApp: NSRunningApplication?
-    // Set while closePanel ends the macOS 27 session itself; the value is its `returningFocus`.
-    private var sessionEnd: Bool?
+    private var closedByClickAt: TimeInterval = 0
 
     let settings = Settings.shared
     private let history = BatteryHistory.shared
@@ -292,14 +291,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.imagePosition = .imageRight
             button.font = Self.titleFont
             button.imageHugsTitle = true
-            if #available(macOS 27, *) {
-                statusItem.expandedInterfaceDelegate = self
-            } else {
-                button.action = #selector(togglePanel(_:))
-                button.target = self
-                // Fire on mouse down so closing the open panel doesn't race with mouse up.
-                button.sendAction(on: [.leftMouseDown, .rightMouseDown])
-            }
+            // Not NSStatusItemExpandedInterfaceDelegate (macOS 27): a test cannot click it.
+            button.action = #selector(togglePanel(_:))
+            button.target = self
+            // Fire on mouse down so closing the open panel doesn't race with mouse up.
+            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
             appearanceObserver = button.observe(\.effectiveAppearance, options: .initial) { [weak self] button, _ in
                 let isLight = button.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .aqua
                 guard let self, self.menuBarIsLight != isLight else { return }
@@ -626,13 +622,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // The status-item button calls this before macOS 27 only.
     @objc private func togglePanel(_ sender: Any?) {
         if panel?.isVisible == true {
             closePanel(returningFocus: true)
-        } else {
+        } else if ProcessInfo.processInfo.systemUptime - closedByClickAt > 0.2 {
+            // Otherwise a monitor closed the menu for this same click.
             showPanel()
         }
+    }
+
+    private func closePanelForClick() {
+        closePanel()
+        closedByClickAt = ProcessInfo.processInfo.systemUptime
     }
 
     private func showPanel() {
@@ -667,7 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         userApp = NSWorkspace.shared.frontmostApplication
         panel.orderFrontRegardless()
         panel.makeKey()
-        if #unavailable(macOS 27) { highlightStatusItem() }
+        highlightStatusItem()
 
         // Drop any stale monitors before installing fresh ones.
         removePanelMonitors()
@@ -681,8 +682,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The color panel makes this app active, and then a click on the empty menu bar comes
         // here. The menu, the color panel and what opens above them are at the pop-up level.
         let ownClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            if let self, (event.window?.level ?? .normal) < .popUpMenu, !self.pointerIsOnStatusItem {
-                self.closePanel()
+            if let self, (event.window?.level ?? .normal) < .popUpMenu,
+               event.window !== self.statusItem.button?.window {
+                self.closePanelForClick()
             }
             return event
         }
@@ -692,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // in another way, and closing it here too would open it again.
         let clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, !self.pointerIsOnStatusItem else { return }
-            self.closePanel()
+            self.closePanelForClick()
         }
         eventMonitors = [escapeMonitor, ownClickMonitor, clickMonitor].compactMap { $0 }
         let center = NSWorkspace.shared.notificationCenter
@@ -742,19 +744,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // Every way to close the menu goes through here, except a click on the status item on
-    // macOS 27: there the end of the session closes it.
-    private func closePanel(returningFocus: Bool = false) {
-        if #available(macOS 27, *), let session = statusItem.expandedInterfaceSession {
-            sessionEnd = returningFocus
-            session.cancel()
-            sessionEnd = nil
-        }
-        hidePanel(returningFocus: returningFocus)
-    }
-
     // `returningFocus` is false when the user has already chosen another app.
-    private func hidePanel(returningFocus: Bool) {
+    private func closePanel(returningFocus: Bool = false) {
         guard let panel, panel.isVisible else { return }
         removePanelMonitors()
         // Saves the number the user is typing.
@@ -958,31 +949,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         blinkTimer?.invalidate()
         blinkTimer = nil
         blinkPhase = 0
-    }
-}
-
-// MARK: - Status-item session
-
-// With this delegate AppKit handles the clicks on the status item, its highlight, and the
-// keyboard navigation of the menu bar. SwiftUI's MenuBarExtra works in the same way.
-@available(macOS 27, *)
-extension AppDelegate: NSStatusItemExpandedInterfaceDelegate {
-    func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
-        guard panel?.isVisible == true else { return showPanel() }
-        // The menu stayed open without a session (see below), so this click closes it.
-        DispatchQueue.main.async { [weak self] in self?.closePanel(returningFocus: true) }
-    }
-
-    func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
-        // macOS may end the session when the focus moves. If it moved to our color panel,
-        // the user still works in the menu.
-        if sessionEnd == nil, NSColorPanel.sharedColorPanelExists, NSColorPanel.shared.isVisible,
-           !pointerIsOnStatusItem,
-           NSColorPanel.shared.isKeyWindow || NSColorPanel.shared.frame.contains(NSEvent.mouseLocation) {
-            highlightStatusItem()
-            return
-        }
-        if animated { panel?.animationBehavior = .utilityWindow }
-        hidePanel(returningFocus: sessionEnd ?? pointerIsOnStatusItem)
     }
 }
