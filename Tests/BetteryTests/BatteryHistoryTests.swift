@@ -94,4 +94,21 @@ final class BatteryHistoryTests: XCTestCase {
         for i in 0...100 { XCTAssertEqual(BatteryManager.percentage(i, of: 100), Double(i)) }
         XCTAssertEqual(BatteryManager.percentage(2500, of: 5000), 50)
     }
+
+    func testTellsTheMenuOnlyWhileItIsOpen() {
+        let history = BatteryHistory(storeURL: nil)
+        var changes = 0
+        let observer = history.objectWillChange.sink { changes += 1 }
+        history.append(percentage: 50, state: .saverOff)
+        XCTAssertEqual(changes, 0)
+        history.isMenuOpen = true
+        XCTAssertEqual(changes, 1, "brings in what changed while it was closed")
+        history.append(percentage: 49, state: .saverOff)
+        XCTAssertGreaterThan(changes, 1)
+        history.isMenuOpen = false
+        let before = changes
+        history.append(percentage: 48, state: .saverOff)
+        XCTAssertEqual(changes, before)
+        observer.cancel()
+    }
 }

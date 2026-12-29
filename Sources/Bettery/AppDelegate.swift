@@ -598,7 +598,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         created.isOpaque = false
         created.backgroundColor = .clear
         created.level = .popUpMenu
-        created.animationBehavior = .none
         created.isMovable = false
         created.hasShadow = true
         // Hide it ourselves so that the monitors are removed too.
@@ -645,6 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshPanelState()
         // Only here, so that no row moves under the pointer while the menu is open.
         appState.significantApps = energyMonitor.appsUsingSignificantEnergy()
+        history.isMenuOpen = true
         history.loadLogIfNeeded()
 
         // OS permission may have changed since last check.
@@ -662,6 +662,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let size = panel.contentViewController?.preferredContentSize ?? CGSize(width: MenuMetrics.width, height: 320)
         let left = TopAnchoredPanel.leftEdge(below: item, width: size.width, visibleFrame: screen?.visibleFrame ?? item)
         panel.setFrame(NSRect(x: left, y: 0, width: size.width, height: size.height), display: true)
+        // Apple's menus open at once and fade out.
         panel.animationBehavior = .none
         // Do not activate the app: that takes the focus from the user's window and does not
         // give it back. A key panel still gets Escape and typing, and draws active switches.
@@ -750,7 +751,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         removePanelMonitors()
         // Saves the number the user is typing.
         panel.makeFirstResponder(nil)
+        panel.animationBehavior = .utilityWindow
         panel.orderOut(nil)
+        history.isMenuOpen = false
         statusItem.button?.highlight(false)
         if NSColorPanel.sharedColorPanelExists { NSColorPanel.shared.close() }
         // A click in the color panel activates this app.

@@ -49,8 +49,17 @@ struct BatterySample: Codable, Equatable {
 final class BatteryHistory: ObservableObject {
     static let shared = BatteryHistory(storeURL: defaultStoreURL())
 
-    @Published private(set) var samples: [BatterySample] = []
-    @Published private(set) var sleepIntervals: [SleepInterval] = []
+    private(set) var samples: [BatterySample] = [] { willSet { publish() } }
+    private(set) var sleepIntervals: [SleepInterval] = [] { willSet { publish() } }
+
+    // Not @Published: a hidden menu would still lay out and draw the graph for each sample.
+    var isMenuOpen = false {
+        didSet { publish() }
+    }
+
+    private func publish() {
+        if isMenuOpen { objectWillChange.send() }
+    }
 
     // The log has the times when the Mac was asleep, and only the graph needs them.
     var needsLog = true
