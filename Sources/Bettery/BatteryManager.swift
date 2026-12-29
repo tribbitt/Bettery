@@ -11,6 +11,7 @@ struct PowerSourceSnapshot {
     let percentage: Double?
     let isCharging: Bool?       // nil: the read failed
     let powerSourceName: String
+    let chargeStatus: String?
 }
 
 final class BatteryManager {
@@ -19,12 +20,12 @@ final class BatteryManager {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
         else {
-            return PowerSourceSnapshot(percentage: nil, isCharging: nil, powerSourceName: "Unknown")
+            return PowerSourceSnapshot(percentage: nil, isCharging: nil, powerSourceName: "Unknown", chargeStatus: nil)
         }
 
         var percentage: Double?
         var isCharging: Bool?
-        var sourceName: String?
+        var chargeStatus: String?
 
         for src in sources {
             guard let desc = IOPSGetPowerSourceDescription(snapshot, src)?.takeUnretainedValue() as? [String: Any]
@@ -37,17 +38,17 @@ final class BatteryManager {
             }
             if let state = desc[kIOPSPowerSourceStateKey] as? String {
                 isCharging = isCharging == true || state == kIOPSACPowerValue
-                if sourceName == nil {
-                    switch state {
-                    case kIOPSACPowerValue:      sourceName = "AC Power"
-                    case kIOPSBatteryPowerValue: sourceName = "Battery"
-                    case kIOPSOffLineValue:      sourceName = "Offline"
-                    default:                     sourceName = state
-                    }
-                }
             }
+            if desc[kIOPSTypeKey] as? String == kIOPSInternalBatteryType { chargeStatus = ChargeStatus.text(for: desc) }
         }
-        return PowerSourceSnapshot(percentage: percentage, isCharging: isCharging, powerSourceName: sourceName ?? "Unknown")
+        let sourceName: String
+        switch IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() as String? {
+        case kIOPMACPowerKey:      sourceName = "Power Adapter"
+        case kIOPMBatteryPowerKey: sourceName = "Battery"
+        case kIOPMUPSPowerKey:     sourceName = "UPS"
+        default:                   sourceName = "Unknown"
+        }
+        return PowerSourceSnapshot(percentage: percentage, isCharging: isCharging, powerSourceName: sourceName, chargeStatus: chargeStatus)
     }
 
     // Multiplies first: 29 / 100 * 100 is 28.999999999999996, and the graph rounds down.
@@ -62,7 +63,7 @@ final class BatteryManager {
         ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
-    // MARK: - Low-Power Mode
+    // MARK: - Low Power Mode
 
     // Waits for the result, so never call it on the main thread. `mayPrompt` is only for a
     // click by the user: an automatic change must not open a password dialog.
@@ -70,11 +71,11 @@ final class BatteryManager {
         let command = Self.pmsetCommand(enabled)
         if Self.run("/usr/bin/sudo", ["-n"] + command) { return true }
         guard mayPrompt else {
-            logger.error("Low-Power Mode did not change: sudo needs a password")
+            logger.error("Low Power Mode did not change: sudo needs a password")
             return false
         }
         return Self.runAsAdministrator(command.joined(separator: " "),
-                                       prompt: "Bettery wants to turn Low-Power Mode \(enabled ? "on" : "off").")
+                                       prompt: "Bettery wants to turn Low Power Mode \(enabled ? "on" : "off").")
     }
 
     private static func pmsetCommand(_ enabled: Bool) -> [String] {
@@ -99,7 +100,7 @@ final class BatteryManager {
             logger.error("Cannot write a sudoers rule for this username")
             return false
         }
-        return Self.runAsAdministrator(script, prompt: "Bettery wants to switch Low-Power Mode without asking for your password.")
+        return Self.runAsAdministrator(script, prompt: "Bettery wants to switch Low Power Mode without asking for your password.")
             && Self.sudoersInstalled()
     }
 
