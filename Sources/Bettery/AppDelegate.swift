@@ -43,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     private var panel: TopAnchoredPanel!
     private var eventMonitor: Any?
-    private var resignActiveObserver: NSObjectProtocol?
+    private var switchObserver: AnyCancellable?
 
     let settings = Settings.shared
     private let history = BatteryHistory.shared
@@ -459,9 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hc = NSHostingController(rootView: root)
         hc.sizingOptions = [.preferredContentSize]
 
-        // .nonactivatingPanel is needed for a menu-bar-launched borderless
-        // panel; we restore the responder chain in showPanel via NSApp.activate
-        // so NSColorPanel.changeColor: reaches the ColorPicker.
+        // .nonactivatingPanel lets it take clicks and typing while another app stays active.
         panel = TopAnchoredPanel(
             contentRect: .zero,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -475,8 +473,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.animationBehavior = .none
         panel.isMovable = false
         panel.hasShadow = true
-        // Manage deactivation explicitly via didResignActiveNotification so monitors are torn down.
+        // Hide it ourselves so that the monitors are removed too.
         panel.hidesOnDeactivate = false
+        // Without this, opening it over a full-screen app shows it on another Space.
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.onCancel = { [weak self] in self?.hidePanel() }
     }
 
@@ -513,10 +513,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panelX = max(panelX, 0)
         panel.setFrame(NSRect(x: panelX, y: 0, width: size.width, height: size.height),
                        display: true)
-        // Activate so the responder chain is intact for NSColorPanel.changeColor:.
-        // .accessory activation policy keeps the Dock icon hidden.
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        // Do not activate the app: that takes the focus from the user's window and does not
+        // give it back. A key panel still gets Escape and typing, and draws active switches.
+        panel.orderFrontRegardless()
+        panel.makeKey()
 
         // Drop any stale monitors before installing fresh ones.
         removePanelMonitors()
@@ -532,13 +532,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.hidePanel()
         }
-        resignActiveObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: NSApp,
-            queue: .main
-        ) { [weak self] _ in
-            self?.hidePanel()
-        }
+        let center = NSWorkspace.shared.notificationCenter
+        switchObserver = center.publisher(for: NSWorkspace.didActivateApplicationNotification)
+            // The color panel activates this app.
+            .filter { $0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication != .current }
+            .merge(with: center.publisher(for: NSWorkspace.activeSpaceDidChangeNotification))
+            .sink { [weak self] _ in self?.hidePanel() }
     }
 
     private func hidePanel() {
@@ -551,10 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
         }
-        if let observer = resignActiveObserver {
-            NotificationCenter.default.removeObserver(observer)
-            resignActiveObserver = nil
-        }
+        switchObserver = nil
     }
 
     // MARK: - Sampling loop
