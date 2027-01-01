@@ -398,6 +398,11 @@ final class ActivatingColorWell: NSColorWell {
         super.activate(exclusive)
         // After it opens, because opening resets the level, and the panel would be behind the menu.
         NSColorPanel.shared.level = .popUpMenu
+        // The user works in the panel now, so it gets the focus, also for clicks on the color
+        // wheel. Closing the menu gives the focus back to the other app.
+        NSColorPanel.shared.becomesKeyOnlyIfNeeded = false
+        NSApp.activate(ignoringOtherApps: true)
+        NSColorPanel.shared.makeKeyAndOrderFront(nil)
     }
 }
 
