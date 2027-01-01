@@ -393,10 +393,11 @@ final class ActivatingColorWell: NSColorWell {
         // The menu opens without activating the app, and by default the color panel
         // stays hidden until its app is active, and on the Space where it opened first.
         NSColorPanel.shared.hidesOnDeactivate = false
-        NSColorPanel.shared.level = .popUpMenu
         NSColorPanel.shared.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         onActivate?()
         super.activate(exclusive)
+        // After it opens, because opening resets the level, and the panel would be behind the menu.
+        NSColorPanel.shared.level = .popUpMenu
     }
 }
 

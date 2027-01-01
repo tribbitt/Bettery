@@ -687,9 +687,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return nil
         }
         // The color panel makes this app active, and then a click on the empty menu bar comes
-        // here. The menu, the color panel and what opens above them are at the pop-up level.
+        // here. The menu and what opens above it are at the pop-up level.
         let ownClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             if let self, (event.window?.level ?? .normal) < .popUpMenu,
+               !(event.window is NSColorPanel),
                event.window !== self.statusItem.button?.window {
                 self.closePanelForClick()
             }
