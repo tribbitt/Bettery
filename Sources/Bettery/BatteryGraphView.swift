@@ -29,16 +29,12 @@ struct BatteryChart: Equatable {
     private static let lowLevel = 10.0
     // Apple fills up to 3 hours without data and leaves longer gaps empty.
     private static let maxFilledSlots = 6
+    private static let maxFilledTime = Double(maxFilledSlots) * slotLength
     // After a longer gap the app was not running or the Mac was asleep. The history has a
     // live sample every 65 seconds or more often.
     private static let maxLiveTime: TimeInterval = 70
-    // A slow charger needs 20 minutes for 1%.
-    private static let maxTimePerPercent: TimeInterval = 45 * 60
     // A gap this short is too narrow to see.
     private static let maxHiddenGap: TimeInterval = 15 * 60
-    // The log gives mean levels, and those of a held battery go up and down by less than 1.
-    // Not exactly 1, because of rounding errors.
-    private static let minRise = 0.99
 
     let start: Date
     let bars: [Bar]
@@ -71,11 +67,12 @@ struct BatteryChart: Equatable {
 
     // The bar shows the mean level. A low level must not disappear in the mean, so one low
     // sample is enough for red. Charging, sleep and Low Power Mode need more than half of the
-    // bar. Charging comes before sleep, so the bars match the charging strip below them.
+    // bar. Charging comes before sleep, so the bars match the charging strip below them, and
+    // goes by the time with samples, because the newest bar is not complete.
     // A sample counts for the time until the next one, because they are not evenly spaced.
     private static func bars(samples: [BatterySample], charging: [DateInterval], sleep: [DateInterval],
                              start: Date) -> [Bar] {
-        struct Slot { var sum = 0.0, time = 0.0, saverTime = 0.0, low = false }
+        struct Slot { var sum = 0.0, time = 0.0, chargingTime = 0.0, saverTime = 0.0, low = false }
         var slots = [Slot](repeating: Slot(), count: slotCount)
         for (n, sample) in samples.enumerated() {
             let offset = sample.timestamp.timeIntervalSince(start)
@@ -85,6 +82,7 @@ struct BatteryChart: Equatable {
             let time = min(max(gap, 1), sample.source == .live ? maxLiveTime : PmsetLogParser.slotLength)
             slots[i].sum += sample.percentage * time
             slots[i].time += time
+            slots[i].chargingTime += sample.state == .charging ? time : 0
             slots[i].saverTime += sample.state == .saverOn ? time : 0
             slots[i].low = slots[i].low || sample.percentage <= lowLevel
         }
@@ -93,9 +91,9 @@ struct BatteryChart: Equatable {
             let bar = DateInterval(start: start.addingTimeInterval(Double(slot) * slotLength), duration: slotLength)
             return intervals.reduce(0) { $0 + ($1.intersection(with: bar)?.duration ?? 0) } * 2 > slotLength
         }
-        func kind(_ slot: Int, low: Bool, saver: Bool) -> BarKind {
+        func kind(_ slot: Int, low: Bool, charging: Bool, saver: Bool) -> BarKind {
             if low { return .low }
-            if isMostly(in: charging, slot) { return .charging }
+            if charging { return .charging }
             if isMostly(in: sleep, slot) { return .sleep }
             return saver ? .saver : .normal
         }
@@ -109,60 +107,34 @@ struct BatteryChart: Equatable {
                 for missing in previous.slot + 1 ..< i {
                     let level = (previous.level + step * Double(missing - previous.slot)).rounded(.down)
                     bars.append(Bar(slot: missing, level: level,
-                                    kind: kind(missing, low: level <= lowLevel, saver: false)))
+                                    kind: kind(missing, low: level <= lowLevel,
+                                               charging: isMostly(in: charging, missing), saver: false)))
                 }
             }
             bars.append(Bar(slot: i, level: level,
-                            kind: kind(i, low: slot.low, saver: slot.saverTime * 2 > slot.time)))
+                            kind: kind(i, low: slot.low, charging: slot.chargingTime * 2 > slot.time,
+                                       saver: slot.saverTime * 2 > slot.time)))
         }
         return bars
     }
 
-    // Apple marks the time the battery takes charge. A sample only says that the power
-    // adapter is connected, so charging stops at the last rise of the level: a full
-    // battery, or one held at a charge limit, gets no mark.
+    // All the time on the power adapter, also with a battery that is full or held at a charge
+    // limit. Apple does the same: in its power log, "IsCharging" is 1 all that time.
     private static func chargingIntervals(samples: [BatterySample], start: Date, end: Date) -> [DateInterval] {
         var intervals: [DateInterval] = []
-        var begin: Date?
-        var lastRise = start
-        var level = 0.0     // the next rise counts from here
-        func close() {
-            defer { begin = nil }
-            guard let begin, lastRise > begin else { return }
-            if let last = intervals.last, begin.timeIntervalSince(last.end) < maxHiddenGap {
-                intervals[intervals.count - 1].end = lastRise
-            } else {
-                intervals.append(DateInterval(start: begin, end: lastRise))
-            }
-        }
-
         var previous: BatterySample?
         for sample in samples where start <= sample.timestamp && sample.timestamp <= end {
             defer { previous = sample }
-            guard sample.state == .charging else {
-                close()
-                continue
-            }
-            // After a gap without samples nobody knows when the battery took charge.
-            guard let previous, previous.state == .charging,
-                  sample.timestamp.timeIntervalSince(previous.timestamp) <= maxTimePerPercent else {
-                close()
-                begin = sample.timestamp
-                lastRise = sample.timestamp
-                level = sample.percentage
-                continue
-            }
-            if sample.percentage >= level + minRise {
-                if begin == nil { begin = previous.timestamp }
-                lastRise = sample.timestamp
-                level = sample.percentage
+            guard let previous, previous.state == .charging else { continue }
+            // After a longer gap nobody knows when the power adapter was disconnected.
+            let gap = sample.timestamp.timeIntervalSince(previous.timestamp)
+            guard gap <= (sample.state == .charging ? maxFilledTime : maxHiddenGap) else { continue }
+            if let last = intervals.last, previous.timestamp.timeIntervalSince(last.end) < maxHiddenGap {
+                intervals[intervals.count - 1].end = sample.timestamp
             } else {
-                level = min(level, sample.percentage)
-                if sample.timestamp.timeIntervalSince(lastRise) > maxTimePerPercent { close() }
+                intervals.append(DateInterval(start: previous.timestamp, end: sample.timestamp))
             }
-            if sample.percentage >= 100 { close() }
         }
-        close()
         return intervals
     }
 

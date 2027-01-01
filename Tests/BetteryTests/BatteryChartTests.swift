@@ -18,37 +18,28 @@ final class BatteryChartTests: XCTestCase {
         minutes.map { sample(Double($0) * minute, level + Double(($0 - minutes.lowerBound) / minutesPerPercent)) }
     }
 
-    func testASlowChargerGetsOneBandUntilTheLastRise() {
-        let intervals = chart(charging(0..<200, from: 40, minutesPerPercent: 20)).charging
-        XCTAssertEqual(intervals, [DateInterval(start: start, end: start + 180 * minute)])
+    func testTheStripLastsAsLongAsThePowerAdapterIsConnected() {
+        let strip = [DateInterval(start: start, end: start + 300 * minute)]
+        let unplugged = [sample(300 * minute, 80, .saverOff), sample(301 * minute, 80, .saverOff)]
+        XCTAssertEqual(chart(charging(0..<300, from: 40, minutesPerPercent: 20) + unplugged).charging, strip)
+        // Full, or held at a charge limit.
+        XCTAssertEqual(chart(charging(0..<300, from: 100, minutesPerPercent: 1000) + unplugged).charging, strip)
     }
 
-    func testABatteryHeldAtALimitGetsNoBand() {
-        XCTAssertEqual(chart(charging(0..<300, from: 80, minutesPerPercent: 1000)).charging, [])
+    func testAMacAsleepOnThePowerAdapterGetsOneStrip() {
+        let chart = chart([sample(0, 80), sample(170 * minute, 80), sample(340 * minute, 80)])
+        XCTAssertEqual(chart.charging, [DateInterval(start: start, end: start + 340 * minute)])
+        XCTAssertEqual(Set(chart.bars.map(\.kind)), [.charging])
     }
 
-    func testTheBandEndsAtTheLastRiseBeforeALimit() {
-        let samples = charging(0..<10, from: 70, minutesPerPercent: 1) + charging(10..<100, from: 79, minutesPerPercent: 1000)
-        XCTAssertEqual(chart(samples).charging, [DateInterval(start: start, end: start + 9 * minute)])
-        XCTAssertEqual(chart(Array(samples.prefix(30))).charging, chart(samples).charging)
-    }
-
-    func testNoBandAcrossAGapWithoutSamples() {
+    func testNoStripAcrossAGapWithoutSamples() {
         let gap = charging(0..<10, from: 40, minutesPerPercent: 1) + charging(300..<310, from: 80, minutesPerPercent: 1)
         XCTAssertEqual(chart(gap).charging, [DateInterval(start: start, end: start + 9 * minute),
                                              DateInterval(start: start + 300 * minute, end: start + 309 * minute)])
         XCTAssertEqual(chart([sample(0, 40), sample(300 * minute, 80)]).charging, [])
     }
 
-    func testMeanLevelsOfAHeldBatteryGiveNoBand() {
-        let held = (0..<30).map { sample(Double($0) * 10 * minute, $0 % 2 == 0 ? 79.5 : 80) }
-        XCTAssertEqual(chart(held).charging, [])
-        // But a rise after that counts.
-        let rise = held + [sample(300 * minute, 80.5), sample(310 * minute, 82)]
-        XCTAssertEqual(chart(rise).charging, [DateInterval(start: start + 290 * minute, end: start + 310 * minute)])
-    }
-
-    func testNoBandAfterTheEndOfTheChart() {
+    func testNoStripAfterTheEndOfTheChart() {
         let end = Int(BatteryChart.duration / minute)
         let intervals = chart(charging(end - 10..<end + 60, from: 20, minutesPerPercent: 1)).charging
         XCTAssertEqual(intervals.map(\.end), [start + BatteryChart.duration])
@@ -67,15 +58,16 @@ final class BatteryChartTests: XCTestCase {
     }
 
     func testBarsAboveTheStripAreCharging() {
-        // From 5%, so the first bar is low. The strip ends after 79 minutes, in the third bar.
-        let samples = charging(0..<80, from: 5, minutesPerPercent: 1) + charging(80..<150, from: 84, minutesPerPercent: 1000)
+        // From 5%, so the first bar is low. The strip ends after 80 minutes, in the third bar.
+        let samples = charging(0..<80, from: 5, minutesPerPercent: 1)
+            + (80..<150).map { sample(Double($0) * minute, 84, .saverOff) }
         let asleep = SleepInterval(start: start + 30 * minute, end: start + 60 * minute)
         let bars = chart(samples, sleep: [asleep]).bars
         XCTAssertEqual(bars.map(\.kind), [.low, .charging, .charging, .normal, .normal])
     }
 
-    func testABatteryHeldAtALimitHasNoChargingBars() {
-        XCTAssertEqual(Set(chart(charging(0..<300, from: 80, minutesPerPercent: 1000)).bars.map(\.kind)), [.normal])
+    func testTheNewestBarIsChargingAtOnce() {
+        XCTAssertEqual(chart(charging(0..<2, from: 50, minutesPerPercent: 1)).bars.map(\.kind), [.charging])
     }
 
     func testFilledBars() {
@@ -101,7 +93,7 @@ final class BatteryChartTests: XCTestCase {
         func intervals(gap: Int) -> Int {
             let unplugged = [sample(10 * minute, 59, .saverOff)]
             return chart(charging(0..<10, from: 50, minutesPerPercent: 1) + unplugged
-                         + charging(9 + gap..<19 + gap, from: 50, minutesPerPercent: 1)).charging.count
+                         + charging(10 + gap..<20 + gap, from: 50, minutesPerPercent: 1)).charging.count
         }
         XCTAssertEqual(intervals(gap: 14), 1)
         XCTAssertEqual(intervals(gap: 15), 2)
@@ -163,7 +155,7 @@ final class BatteryChartTests: XCTestCase {
         XCTAssertEqual(thin.charging.count, full.charging.count)
         for (a, b) in zip(full.charging, thin.charging) {
             XCTAssertEqual(a.start.timeIntervalSince(b.start), 0, accuracy: 60)
-            XCTAssertEqual(a.end, b.end)
+            XCTAssertEqual(a.end.timeIntervalSince(b.end), 0, accuracy: 60)
         }
     }
 }
