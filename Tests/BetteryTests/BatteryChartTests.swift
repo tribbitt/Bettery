@@ -66,6 +66,18 @@ final class BatteryChartTests: XCTestCase {
         XCTAssertEqual(kind([0...8, 20...60]), .sleep)
     }
 
+    func testBarsAboveTheStripAreCharging() {
+        // From 5%, so the first bar is low. The strip ends after 79 minutes, in the third bar.
+        let samples = charging(0..<80, from: 5, minutesPerPercent: 1) + charging(80..<150, from: 84, minutesPerPercent: 1000)
+        let asleep = SleepInterval(start: start + 30 * minute, end: start + 60 * minute)
+        let bars = chart(samples, sleep: [asleep]).bars
+        XCTAssertEqual(bars.map(\.kind), [.low, .charging, .charging, .normal, .normal])
+    }
+
+    func testABatteryHeldAtALimitHasNoChargingBars() {
+        XCTAssertEqual(Set(chart(charging(0..<300, from: 80, minutesPerPercent: 1000)).bars.map(\.kind)), [.normal])
+    }
+
     func testFilledBars() {
         let slot = BatteryChart.slotLength
         let sleep = SleepInterval(start: start + 2 * slot, end: start + 3 * slot)

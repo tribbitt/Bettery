@@ -9,7 +9,7 @@ import Charts
 // MARK: - Chart data
 
 struct BatteryChart: Equatable {
-    enum BarKind { case normal, low, saver, sleep }
+    enum BarKind { case normal, low, charging, saver, sleep }
 
     struct Bar: Equatable {
         let slot: Int
@@ -47,8 +47,9 @@ struct BatteryChart: Equatable {
 
     init(samples: [BatterySample], sleep: [SleepInterval], end: Date) {
         start = end.addingTimeInterval(-Self.duration)
-        bars = Self.bars(samples: samples, sleep: sleep, start: start)
         charging = Self.chargingIntervals(samples: samples, start: start, end: end)
+        bars = Self.bars(samples: samples, charging: charging,
+                         sleep: sleep.map { DateInterval(start: $0.start, end: max($0.start, $0.end)) }, start: start)
         hourMarks = Self.hourMarks(start: start)
     }
 
@@ -69,9 +70,11 @@ struct BatteryChart: Equatable {
     }
 
     // The bar shows the mean level. A low level must not disappear in the mean, so one low
-    // sample is enough for red. Low Power Mode and sleep need more than half of the bar.
+    // sample is enough for red. Charging, sleep and Low Power Mode need more than half of the
+    // bar. Charging comes before sleep, so the bars match the charging strip below them.
     // A sample counts for the time until the next one, because they are not evenly spaced.
-    private static func bars(samples: [BatterySample], sleep: [SleepInterval], start: Date) -> [Bar] {
+    private static func bars(samples: [BatterySample], charging: [DateInterval], sleep: [DateInterval],
+                             start: Date) -> [Bar] {
         struct Slot { var sum = 0.0, time = 0.0, saverTime = 0.0, low = false }
         var slots = [Slot](repeating: Slot(), count: slotCount)
         for (n, sample) in samples.enumerated() {
@@ -86,13 +89,15 @@ struct BatteryChart: Equatable {
             slots[i].low = slots[i].low || sample.percentage <= lowLevel
         }
 
-        func isAsleep(_ slot: Int) -> Bool {
-            let from = start.addingTimeInterval(Double(slot) * slotLength), to = from.addingTimeInterval(slotLength)
-            let time = sleep.reduce(0) { $0 + max(0, min($1.end, to).timeIntervalSince(max($1.start, from))) }
-            return time * 2 > slotLength
+        func isMostly(in intervals: [DateInterval], _ slot: Int) -> Bool {
+            let bar = DateInterval(start: start.addingTimeInterval(Double(slot) * slotLength), duration: slotLength)
+            return intervals.reduce(0) { $0 + ($1.intersection(with: bar)?.duration ?? 0) } * 2 > slotLength
         }
-        func kind(low: Bool, asleep: Bool, saver: Bool) -> BarKind {
-            low ? .low : asleep ? .sleep : saver ? .saver : .normal
+        func kind(_ slot: Int, low: Bool, saver: Bool) -> BarKind {
+            if low { return .low }
+            if isMostly(in: charging, slot) { return .charging }
+            if isMostly(in: sleep, slot) { return .sleep }
+            return saver ? .saver : .normal
         }
 
         var bars: [Bar] = []
@@ -104,11 +109,11 @@ struct BatteryChart: Equatable {
                 for missing in previous.slot + 1 ..< i {
                     let level = (previous.level + step * Double(missing - previous.slot)).rounded(.down)
                     bars.append(Bar(slot: missing, level: level,
-                                    kind: kind(low: level <= lowLevel, asleep: isAsleep(missing), saver: false)))
+                                    kind: kind(missing, low: level <= lowLevel, saver: false)))
                 }
             }
             bars.append(Bar(slot: i, level: level,
-                            kind: kind(low: slot.low, asleep: isAsleep(i), saver: slot.saverTime * 2 > slot.time)))
+                            kind: kind(i, low: slot.low, saver: slot.saverTime * 2 > slot.time)))
         }
         return bars
     }
@@ -353,6 +358,7 @@ struct BatteryLevelChart: View, Equatable {
         switch kind {
         case .normal: return normal
         case .low:    return Color(nsColor: .systemRed)
+        case .charging: return charging
         case .saver:  return saver
         case .sleep:  return sleep
         }
