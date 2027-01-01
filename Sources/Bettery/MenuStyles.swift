@@ -172,7 +172,9 @@ private struct MenuBackground: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: MenuMetrics.cornerRadius, style: .continuous)
         if #available(macOS 26, *) {
-            content.glassEffect(.regular, in: shape)
+            // The glass of an active window also draws faintly in the corners. Without the clip,
+            // macOS draws the shadow and edge of the window as a rectangle.
+            content.glassEffect(.regular, in: shape).clipShape(shape)
         } else {
             content.background(MenuMaterial()).clipShape(shape)
         }
