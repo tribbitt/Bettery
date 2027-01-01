@@ -32,11 +32,26 @@ final class BatteryChartTests: XCTestCase {
         XCTAssertEqual(Set(chart.bars.map(\.kind)), [.charging])
     }
 
-    func testNoStripAcrossAGapWithoutSamples() {
-        let gap = charging(0..<10, from: 40, minutesPerPercent: 1) + charging(300..<310, from: 80, minutesPerPercent: 1)
-        XCTAssertEqual(chart(gap).charging, [DateInterval(start: start, end: start + 9 * minute),
-                                             DateInterval(start: start + 300 * minute, end: start + 309 * minute)])
-        XCTAssertEqual(chart([sample(0, 40), sample(300 * minute, 80)]).charging, [])
+    func testTheLogGivesTheTimesWhenTheAppWasNotRunning() {
+        let live = charging(0..<10, from: 40, minutesPerPercent: 1) + [sample(600 * minute, 80), sample(601 * minute, 80)]
+        XCTAssertEqual(chart(live).charging, [DateInterval(start: start, end: start + 601 * minute)],
+                       "nothing says that the adapter was disconnected")
+        let changes = [AdapterChange(date: start - 60, isConnected: true),
+                       AdapterChange(date: start + 20 * minute, isConnected: false),
+                       AdapterChange(date: start + 300 * minute, isConnected: true)]
+        let chart = BatteryChart(samples: live, sleep: [], adapterChanges: changes, end: start + BatteryChart.duration)
+        XCTAssertEqual(chart.charging, [DateInterval(start: start, end: start + 20 * minute),
+                                        DateInterval(start: start + 300 * minute, end: start + 601 * minute)])
+    }
+
+    func testTheExactTimesReplaceTheMeansOfTheLog() {
+        let means = [0.0, 10, 20].map {
+            BatterySample(timestamp: start + $0 * minute, percentage: 50, state: $0 == 10 ? .charging : .saverOff, source: .event)
+        }
+        let changes = [AdapterChange(date: start + 14 * minute, isConnected: true),
+                       AdapterChange(date: start + 19 * minute, isConnected: false)]
+        XCTAssertEqual(BatteryChart(samples: means, sleep: [], adapterChanges: changes, end: start + BatteryChart.duration).charging,
+                       [DateInterval(start: start + 14 * minute, end: start + 19 * minute)])
     }
 
     func testNoStripAfterTheEndOfTheChart() {

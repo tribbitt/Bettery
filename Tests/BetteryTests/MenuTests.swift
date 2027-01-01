@@ -43,12 +43,12 @@ final class MenuTests: XCTestCase {
         for sources in [[ups, internalBattery], [internalBattery, ups]] {
             let snapshot = BatteryManager.snapshot(of: sources, providing: kIOPMUPSPowerKey)
             XCTAssertEqual(snapshot.percentage, 90)
-            XCTAssertEqual(snapshot.isCharging, true)
+            XCTAssertEqual(snapshot.isOnAdapter, true)
             XCTAssertEqual(snapshot.powerSourceName, "UPS")
         }
         let failed = BatteryManager.snapshot(of: [], providing: nil)
         XCTAssertNil(failed.percentage)
-        XCTAssertNil(failed.isCharging)
+        XCTAssertNil(failed.isOnAdapter)
     }
 
     func testPartyModeNeedsAColorThatChanges() {

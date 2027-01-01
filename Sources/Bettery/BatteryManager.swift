@@ -2,6 +2,7 @@ import Foundation
 import IOKit.ps
 
 enum BatteryState: String, Codable {
+    // Connected to the power adapter, also while the battery is full or held at a charge limit.
     case charging
     case saverOn
     case saverOff
@@ -9,18 +10,18 @@ enum BatteryState: String, Codable {
 
 struct PowerSourceSnapshot {
     let percentage: Double?
-    let isCharging: Bool?       // nil: the read failed
+    let isOnAdapter: Bool?      // nil: the read failed
     let powerSourceName: String
     let chargeStatus: String?
 }
 
 final class BatteryManager {
-    // Single IOPSCopyPowerSourcesInfo IPC call returning percentage, charging, and source name.
+    // Single IOPSCopyPowerSourcesInfo IPC call returning percentage, adapter state and source name.
     func readPowerSource() -> PowerSourceSnapshot {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef]
         else {
-            return PowerSourceSnapshot(percentage: nil, isCharging: nil, powerSourceName: "Unknown", chargeStatus: nil)
+            return PowerSourceSnapshot(percentage: nil, isOnAdapter: nil, powerSourceName: "Unknown", chargeStatus: nil)
         }
 
         return Self.snapshot(
@@ -38,7 +39,7 @@ final class BatteryManager {
            let maxCap = battery[kIOPSMaxCapacityKey] as? Int, maxCap > 0 {
             percentage = Self.percentage(cap, of: maxCap)
         }
-        let isCharging = (battery[kIOPSPowerSourceStateKey] as? String).map { $0 == kIOPSACPowerValue }
+        let isOnAdapter = (battery[kIOPSPowerSourceStateKey] as? String).map { $0 == kIOPSACPowerValue }
         let sourceName: String
         switch providing {
         case kIOPMACPowerKey:      sourceName = "Power Adapter"
@@ -46,7 +47,7 @@ final class BatteryManager {
         case kIOPMUPSPowerKey:     sourceName = "UPS"
         default:                   sourceName = "Unknown"
         }
-        return PowerSourceSnapshot(percentage: percentage, isCharging: isCharging, powerSourceName: sourceName,
+        return PowerSourceSnapshot(percentage: percentage, isOnAdapter: isOnAdapter, powerSourceName: sourceName,
                                    chargeStatus: internalBattery.flatMap { ChargeStatus.text(for: $0) })
     }
 

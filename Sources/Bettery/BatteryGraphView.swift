@@ -29,7 +29,6 @@ struct BatteryChart: Equatable {
     private static let lowLevel = 10.0
     // Apple fills up to 3 hours without data and leaves longer gaps empty.
     private static let maxFilledSlots = 6
-    private static let maxFilledTime = Double(maxFilledSlots) * slotLength
     // After a longer gap the app was not running or the Mac was asleep. The history has a
     // live sample every 65 seconds or more often.
     private static let maxLiveTime: TimeInterval = 70
@@ -41,9 +40,9 @@ struct BatteryChart: Equatable {
     let charging: [DateInterval]
     let hourMarks: [HourMark]
 
-    init(samples: [BatterySample], sleep: [SleepInterval], end: Date) {
+    init(samples: [BatterySample], sleep: [SleepInterval], adapterChanges: [AdapterChange] = [], end: Date) {
         start = end.addingTimeInterval(-Self.duration)
-        charging = Self.chargingIntervals(samples: samples, start: start, end: end)
+        charging = Self.chargingIntervals(samples: samples, changes: adapterChanges, start: start, end: end)
         bars = Self.bars(samples: samples, charging: charging,
                          sleep: sleep.map { DateInterval(start: $0.start, end: max($0.start, $0.end)) }, start: start)
         hourMarks = Self.hourMarks(start: start)
@@ -67,12 +66,11 @@ struct BatteryChart: Equatable {
 
     // The bar shows the mean level. A low level must not disappear in the mean, so one low
     // sample is enough for red. Charging, sleep and Low Power Mode need more than half of the
-    // bar. Charging comes before sleep, so the bars match the charging strip below them, and
-    // goes by the time with samples, because the newest bar is not complete.
+    // bar. Charging comes before sleep, so the bars match the charging strip below them.
     // A sample counts for the time until the next one, because they are not evenly spaced.
     private static func bars(samples: [BatterySample], charging: [DateInterval], sleep: [DateInterval],
                              start: Date) -> [Bar] {
-        struct Slot { var sum = 0.0, time = 0.0, chargingTime = 0.0, saverTime = 0.0, low = false }
+        struct Slot { var sum = 0.0, time = 0.0, saverTime = 0.0, low = false }
         var slots = [Slot](repeating: Slot(), count: slotCount)
         for (n, sample) in samples.enumerated() {
             let offset = sample.timestamp.timeIntervalSince(start)
@@ -82,18 +80,20 @@ struct BatteryChart: Equatable {
             let time = min(max(gap, 1), sample.source == .live ? maxLiveTime : PmsetLogParser.slotLength)
             slots[i].sum += sample.percentage * time
             slots[i].time += time
-            slots[i].chargingTime += sample.state == .charging ? time : 0
             slots[i].saverTime += sample.state == .saverOn ? time : 0
             slots[i].low = slots[i].low || sample.percentage <= lowLevel
         }
 
-        func isMostly(in intervals: [DateInterval], _ slot: Int) -> Bool {
-            let bar = DateInterval(start: start.addingTimeInterval(Double(slot) * slotLength), duration: slotLength)
-            return intervals.reduce(0) { $0 + ($1.intersection(with: bar)?.duration ?? 0) } * 2 > slotLength
+        func isMostly(in intervals: [DateInterval], _ slot: Int, until now: Date = .distantFuture) -> Bool {
+            let from = start.addingTimeInterval(Double(slot) * slotLength)
+            let bar = DateInterval(start: from, end: max(from, min(from.addingTimeInterval(slotLength), now)))
+            return intervals.reduce(0) { $0 + ($1.intersection(with: bar)?.duration ?? 0) } * 2 > bar.duration
         }
-        func kind(_ slot: Int, low: Bool, charging: Bool, saver: Bool) -> BarKind {
+        // The newest bar is not complete yet.
+        let now = samples.last?.timestamp ?? start
+        func kind(_ slot: Int, low: Bool, saver: Bool) -> BarKind {
             if low { return .low }
-            if charging { return .charging }
+            if isMostly(in: charging, slot, until: now) { return .charging }
             if isMostly(in: sleep, slot) { return .sleep }
             return saver ? .saver : .normal
         }
@@ -107,34 +107,40 @@ struct BatteryChart: Equatable {
                 for missing in previous.slot + 1 ..< i {
                     let level = (previous.level + step * Double(missing - previous.slot)).rounded(.down)
                     bars.append(Bar(slot: missing, level: level,
-                                    kind: kind(missing, low: level <= lowLevel,
-                                               charging: isMostly(in: charging, missing), saver: false)))
+                                    kind: kind(missing, low: level <= lowLevel, saver: false)))
                 }
             }
             bars.append(Bar(slot: i, level: level,
-                            kind: kind(i, low: slot.low, charging: slot.chargingTime * 2 > slot.time,
-                                       saver: slot.saverTime * 2 > slot.time)))
+                            kind: kind(i, low: slot.low, saver: slot.saverTime * 2 > slot.time)))
         }
         return bars
     }
 
     // All the time on the power adapter, also with a battery that is full or held at a charge
-    // limit. Apple does the same: in its power log, "IsCharging" is 1 all that time.
-    private static func chargingIntervals(samples: [BatterySample], start: Date, end: Date) -> [DateInterval] {
+    // limit. Apple does the same: in its power log, "IsCharging" is 1 all that time, and it
+    // stays 1 until an entry says something else.
+    private static func chargingIntervals(samples: [BatterySample], changes: [AdapterChange],
+                                          start: Date, end: Date) -> [DateInterval] {
+        // The samples from the log are means of 10 minutes, so they count only without the changes.
+        let states = (samples.filter { $0.source == .live || changes.isEmpty }
+            .map { AdapterChange(date: $0.timestamp, isConnected: $0.state == .charging) } + changes)
+            .filter { $0.date <= end }
+            .sorted { $0.date < $1.date }
         var intervals: [DateInterval] = []
-        var previous: BatterySample?
-        for sample in samples where start <= sample.timestamp && sample.timestamp <= end {
-            defer { previous = sample }
-            guard let previous, previous.state == .charging else { continue }
-            // After a longer gap nobody knows when the power adapter was disconnected.
-            let gap = sample.timestamp.timeIntervalSince(previous.timestamp)
-            guard gap <= (sample.state == .charging ? maxFilledTime : maxHiddenGap) else { continue }
-            if let last = intervals.last, previous.timestamp.timeIntervalSince(last.end) < maxHiddenGap {
-                intervals[intervals.count - 1].end = sample.timestamp
+        var connected: Date?
+        func close(at date: Date) {
+            defer { connected = nil }
+            guard let from = connected.map({ max($0, start) }), date > from else { return }
+            if let last = intervals.last, from.timeIntervalSince(last.end) < maxHiddenGap {
+                intervals[intervals.count - 1].end = date
             } else {
-                intervals.append(DateInterval(start: previous.timestamp, end: sample.timestamp))
+                intervals.append(DateInterval(start: from, end: date))
             }
         }
+        for state in states {
+            if !state.isConnected { close(at: state.date) } else if connected == nil { connected = state.date }
+        }
+        if let last = states.last { close(at: last.date) }
         return intervals
     }
 
@@ -192,6 +198,7 @@ private final class ChartCache {
         let sampleCount: Int
         let lastSample: Date?
         let sleep: [SleepInterval]
+        let adapterChanges: [AdapterChange]
         let end: Date
     }
     private var key: Key?
@@ -201,9 +208,11 @@ private final class ChartCache {
         let key = Key(sampleCount: history.samples.count,
                       lastSample: history.samples.last?.timestamp,
                       sleep: history.sleepIntervals,
+                      adapterChanges: history.adapterChanges,
                       end: BatteryChart.end(for: Date()))
         if key == self.key, let chart { return chart }
-        let chart = BatteryChart(samples: history.samples, sleep: key.sleep, end: key.end)
+        let chart = BatteryChart(samples: history.samples, sleep: key.sleep,
+                                 adapterChanges: key.adapterChanges, end: key.end)
         self.key = key
         self.chart = chart
         return chart

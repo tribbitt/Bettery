@@ -6,10 +6,17 @@ struct SleepInterval: Codable, Equatable {
     let end: Date
 }
 
+// From `date` on, until the next change.
+struct AdapterChange: Equatable {
+    let date: Date
+    let isConnected: Bool
+}
+
 enum PmsetLogParser {
     struct Log {
         let samples: [BatterySample]            // one for each 10-minute slot with events
         let sleepIntervals: [SleepInterval]     // DarkWake does not end one
+        let adapterChanges: [AdapterChange]     // the first one is the state at the start
     }
 
     static let slotLength: TimeInterval = 10 * 60
@@ -23,8 +30,10 @@ enum PmsetLogParser {
         autoreleasepool {
             // The clock can have been set back since an event.
             let window = start.timeIntervalSince1970...max(start, Date()).timeIntervalSince1970
-            guard let events = streamEvents(in: window, command: command, timeLimit: timeLimit) else { return nil }
-            return Log(samples: samples(from: events), sleepIntervals: sleepIntervals(from: events, in: window))
+            guard let (events, before) = streamEvents(in: window, command: command, timeLimit: timeLimit)
+            else { return nil }
+            return Log(samples: samples(from: events), sleepIntervals: sleepIntervals(from: events, in: window),
+                       adapterChanges: adapterChanges(from: events, before: before, in: window))
         }
     }
 
@@ -40,13 +49,14 @@ enum PmsetLogParser {
 
     private struct Power {
         let percentage: Double
-        let charging: Bool
+        let onAdapter: Bool
     }
 
     // Streams `pmset -g log` in 64 KB chunks so the full multi-MB log is never
     // buffered in memory, and parses matching lines without regex or DateFormatter.
+    // `before` is the last power state from before the window.
     private static func streamEvents(in window: ClosedRange<TimeInterval>, command: [String],
-                                     timeLimit: TimeInterval) -> [RawEvent]? {
+                                     timeLimit: TimeInterval) -> (events: [RawEvent], before: Power?)? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: command[0])
         task.arguments = Array(command.dropFirst())
@@ -70,6 +80,17 @@ enum PmsetLogParser {
         var lineBuf: [UInt8] = []
         lineBuf.reserveCapacity(512)
         var results: [RawEvent] = []
+        var before: Power?
+        func add(_ line: ArraySlice<UInt8>) {
+            guard let event = parseLine(line), event.date.timeIntervalSince1970 <= window.upperBound else { return }
+            if event.date.timeIntervalSince1970 >= window.lowerBound {
+                results.append(event)
+            } else {
+                before = event.power ?? before
+                // A sleep can begin before the window.
+                if event.change != nil { results.append(RawEvent(date: event.date, change: event.change, power: nil)) }
+            }
+        }
 
         while true {
             let n = read(fd, &chunk, chunk.count)
@@ -79,14 +100,10 @@ enum PmsetLogParser {
             var start = 0
             for i in 0..<n where chunk[i] == 0x0A { // '\n'
                 if lineBuf.isEmpty {
-                    if let ev = parseLine(chunk[start..<i], window: window) {
-                        results.append(ev)
-                    }
+                    add(chunk[start..<i])
                 } else {
                     lineBuf.append(contentsOf: chunk[start..<i])
-                    if let ev = parseLine(lineBuf[...], window: window) {
-                        results.append(ev)
-                    }
+                    add(lineBuf[...])
                     lineBuf.removeAll(keepingCapacity: true)
                 }
                 start = i + 1
@@ -95,31 +112,26 @@ enum PmsetLogParser {
                 lineBuf.append(contentsOf: chunk[start..<n])
             }
         }
-        if !lineBuf.isEmpty, let ev = parseLine(lineBuf[...], window: window) {
-            results.append(ev)
-        }
+        if !lineBuf.isEmpty { add(lineBuf[...]) }
         task.waitUntilExit()
         limit.cancel()
         guard task.terminationReason == .exit, task.terminationStatus == 0 else {
             logger.error("\(command[0], privacy: .public) failed or took too long")
             return nil
         }
-        return results
+        return (results, before)
     }
 
     // Parses lines of the form:
     //   2026-12-28 22:04:08 -0800 Assertions          \t... Using AC(Charge: 100)
     //   2026-12-28 22:04:08 -0800 Sleep               \t... Using Batt (Charge:95)
-    private static func parseLine(_ bytes: ArraySlice<UInt8>, window: ClosedRange<TimeInterval>) -> RawEvent? {
+    private static func parseLine(_ bytes: ArraySlice<UInt8>) -> RawEvent? {
         // Must have at least the 25-byte timestamp + space + event.
         guard bytes.count >= 40 else { return nil }
         let change = change(bytes), power = power(bytes)
-        // A sleep can begin before the window, so those lines count from the start of the log.
         guard change != nil || power != nil,
-              let epoch = parseTimestamp(bytes, at: bytes.startIndex), epoch <= window.upperBound,
-              change != nil || epoch >= window.lowerBound else { return nil }
-        return RawEvent(date: Date(timeIntervalSince1970: epoch), change: change,
-                        power: epoch >= window.lowerBound ? power : nil)
+              let epoch = parseTimestamp(bytes, at: bytes.startIndex) else { return nil }
+        return RawEvent(date: Date(timeIntervalSince1970: epoch), change: change, power: power)
     }
 
     // GOTCHA: DarkWake fires every ~15-30 min during sleep (keepalive/BT/push) and does NOT
@@ -176,7 +188,7 @@ enum PmsetLogParser {
         }
         guard digits > 0, pct <= 100 else { return nil }
 
-        return Power(percentage: Double(pct), charging: isAC)
+        return Power(percentage: Double(pct), onAdapter: isAC)
     }
 
     // Parses "YYYY-MM-DD HH:MM:SS ±HHMM" into Unix epoch seconds via timegm.
@@ -237,14 +249,14 @@ enum PmsetLogParser {
 
     // One averaged sample per 10-min slot.
     private static func samples(from raw: [RawEvent]) -> [BatterySample] {
-        var buckets: [Int: (total: Double, count: Int, charging: Int)] = [:]
+        var buckets: [Int: (total: Double, count: Int, onAdapter: Int)] = [:]
         for e in raw {
             guard let power = e.power else { continue }
             let slot = slot(e.date)
             var b = buckets[slot] ?? (0, 0, 0)
             b.total += power.percentage
             b.count += 1
-            b.charging += power.charging ? 1 : 0
+            b.onAdapter += power.onAdapter ? 1 : 0
             buckets[slot] = b
         }
         return buckets
@@ -252,9 +264,22 @@ enum PmsetLogParser {
             .map { slot, b in
                 let date = Date(timeIntervalSince1970: Double(slot) * slotLength)
                 let avg = b.total / Double(b.count)
-                let state: BatteryState = b.charging * 2 > b.count ? .charging : .saverOff
+                let state: BatteryState = b.onAdapter * 2 > b.count ? .charging : .saverOff
                 return BatterySample(timestamp: date, percentage: avg, state: state, source: .event)
             }
+    }
+
+    // The exact times. The log can be silent for hours, and then nothing has changed.
+    private static func adapterChanges(from raw: [RawEvent], before: Power?,
+                                       in window: ClosedRange<TimeInterval>) -> [AdapterChange] {
+        var changes = before.map {
+            [AdapterChange(date: Date(timeIntervalSince1970: window.lowerBound), isConnected: $0.onAdapter)]
+        } ?? []
+        for event in raw {
+            guard let power = event.power, power.onAdapter != changes.last?.isConnected else { continue }
+            changes.append(AdapterChange(date: event.date, isConnected: power.onAdapter))
+        }
+        return changes
     }
 
     // Cut to the window. In the order of the log, not of the dates: the clock can change.

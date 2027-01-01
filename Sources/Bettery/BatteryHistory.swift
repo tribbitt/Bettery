@@ -51,6 +51,7 @@ final class BatteryHistory: ObservableObject {
 
     private(set) var samples: [BatterySample] = [] { willSet { publish() } }
     private(set) var sleepIntervals: [SleepInterval] = [] { willSet { publish() } }
+    private(set) var adapterChanges: [AdapterChange] = [] { willSet { publish() } }
 
     // Not @Published: a hidden menu would still lay out and draw the graph for each sample.
     var isMenuOpen = false {
@@ -61,7 +62,8 @@ final class BatteryHistory: ObservableObject {
         if isMenuOpen { objectWillChange.send() }
     }
 
-    // The log has the times when the Mac was asleep, and only the graph needs them.
+    // The log has the times when the Mac was asleep, and when the power adapter was connected
+    // while the app was not running. Only the graph needs them.
     var needsLog = true
 
     private static let windowDuration: TimeInterval = 24 * 3600
@@ -168,6 +170,7 @@ final class BatteryHistory: ObservableObject {
         let events = log.samples.filter { !liveSlots.contains(PmsetLogParser.slot($0.timestamp)) }
         samples = Self.cleaned(live + events, now: now)
         sleepIntervals = log.sleepIntervals
+        adapterChanges = log.adapterChanges
     }
 
     // MARK: - Saving

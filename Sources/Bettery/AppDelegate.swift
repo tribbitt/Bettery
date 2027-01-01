@@ -131,10 +131,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the first paint flashes the property defaults (100%, saverOff).
         let power = battery.readPowerSource()
         let pct = power.percentage ?? 100
-        let charging = power.isCharging ?? false
+        let onAdapter = power.isOnAdapter ?? false
         let saverOn = battery.isLowPowerModeEnabled()
         lastBatteryPct = pct
-        lastBatteryState = charging ? .charging : saverOn ? .saverOn : .saverOff
+        lastBatteryState = onAdapter ? .charging : saverOn ? .saverOn : .saverOff
         appState.saverOn = saverOn
 
         setupStatusItem()
@@ -818,11 +818,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private struct PowerReading {
         let percentage: Double
-        let charging: Bool
+        let onAdapter: Bool
         let saverOn: Bool
         let sourceName: String
         let chargeStatus: String?
-        var state: BatteryState { charging ? .charging : saverOn ? .saverOn : .saverOff }
+        var state: BatteryState { onAdapter ? .charging : saverOn ? .saverOn : .saverOff }
     }
 
     // `saverOn` is for a change that macOS may not report yet.
@@ -832,7 +832,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return PowerReading(
             // A failed read keeps the last known values: it must not look like an unplug.
             percentage: power.percentage ?? lastBatteryPct,
-            charging: power.isCharging ?? (lastBatteryState == .charging),
+            onAdapter: power.isOnAdapter ?? (lastBatteryState == .charging),
             saverOn: saverOn ?? battery.isLowPowerModeEnabled(),
             sourceName: power.powerSourceName,
             chargeStatus: power.chargeStatus
@@ -873,7 +873,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The policy gives each change once, so do not ask while none can start.
         guard !isApplyingChange else { return }
         let reading = SaverPolicy.Reading(cpu: cpu, gpu: gpu, battery: power.percentage,
-                                          onAdapter: power.charging, saverOn: power.saverOn,
+                                          onAdapter: power.onAdapter, saverOn: power.saverOn,
                                           isSessionActive: isSessionActive)
         let thresholds = SaverPolicy.Thresholds(saverOnAtCPU: settings.saverOnAtCPU,
                                                 saverOffAtCPU: settings.saverOffAtCPU,

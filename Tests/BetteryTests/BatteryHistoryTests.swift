@@ -72,7 +72,8 @@ final class BatteryHistoryTests: XCTestCase {
         let history = try history([live(slotStart + 30)])
         let sleep = SleepInterval(start: slotStart + 1200, end: slotStart + 1800)
         let log = PmsetLogParser.Log(samples: [event(slotStart), event(slotStart + 600, 48), event(slotStart + 1200, 47)],
-                                     sleepIntervals: [sleep])
+                                     sleepIntervals: [sleep],
+                                     adapterChanges: [AdapterChange(date: slotStart, isConnected: true)])
         history.merge(log)
         // The first event has a live sample in its 10 minutes.
         XCTAssertEqual(history.samples.map(\.percentage), [50, 48, 47])
@@ -80,6 +81,7 @@ final class BatteryHistoryTests: XCTestCase {
         history.merge(log)
         XCTAssertEqual(history.samples, first)
         XCTAssertEqual(history.sleepIntervals, [sleep])
+        XCTAssertEqual(history.adapterChanges, log.adapterChanges)
     }
 
     func testSavesAndLoads() throws {

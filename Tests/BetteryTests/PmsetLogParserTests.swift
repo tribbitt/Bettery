@@ -29,6 +29,15 @@ final class PmsetLogParserTests: XCTestCase {
         ])
     }
 
+    func testAdapterChangesHaveTheExactTimesAndTheStateAtTheStart() throws {
+        let log = try log([line(-90_000, "Assertions", "Batt(Charge: 50)"), line(-89_000, "Assertions", "AC(Charge: 50)"),
+                           line(5, "Assertions", "AC(Charge: 80)"), line(601, "Assertions", "Batt(Charge: 80)"),
+                           line(605, "Assertions", "BATT (Charge: 80)"), line(900, "Assertions", "AC(Charge: 79)")])
+        XCTAssertEqual(log.adapterChanges.map(\.isConnected), [true, false, true])
+        XCTAssertEqual(log.adapterChanges.dropFirst().map(\.date), [slotStart + 601, slotStart + 900])
+        XCTAssertEqual(try XCTUnwrap(log.adapterChanges.first).date.timeIntervalSinceNow, -86_400, accuracy: 10)
+    }
+
     func testRefusesImpossibleLevels() throws {
         let log = try log(["99999999999999999999", "101", "1000", "", "-5"].map { line(10, "Assertions", "AC(Charge: \($0))") })
         XCTAssertEqual(log.samples, [])
